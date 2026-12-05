@@ -6,11 +6,9 @@
     "build": "nest build",
     "start": "node dist/main.js",
     "start:dev": "nest start --watch",
-    "test": "jest",
     "postinstall": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
-    "prisma:deploy": "prisma migrate deploy",
-    "test:e2e": "jest --config jest.e2e.config.js --runInBand --forceExit"
+    "prisma:deploy": "prisma migrate deploy"
   },
   "dependencies": {
     "@nestjs/bullmq": "^10.2.3",

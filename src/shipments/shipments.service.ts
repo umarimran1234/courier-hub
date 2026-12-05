@@ -3,6 +3,7 @@ import { Courier, Prisma, Shipment, ShipmentStatus, Tenant } from '@prisma/clien
 import { AccountsService } from '../accounts/accounts.service';
 import { CourierRegistry } from '../couriers/courier.registry';
 import { TERMINAL_STATUSES, TrackResult } from '../couriers/courier.types';
+import { CourierError } from '../couriers/courier.errors';
 import { mapStatus } from '../couriers/status-mapper';
 import { NotifyService } from '../notify/notify.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -28,8 +29,22 @@ export class ShipmentsService {
 
   // ------------------------------------------------------------------ book
 
+  /** Orders being booked right now, so a second request can't reach the courier before the first is stored. */
+  private booking = new Set<string>();
+
   async book(tenant: Tenant, dto: BookShipmentDto) {
     const courier = this.registry.parse(dto.courier);
+    const key = `${tenant.id}:${courier}:${dto.orderRef}`;
+    if (this.booking.has(key)) throw new ConflictException({ message: `Order "${dto.orderRef}" is being booked with ${courier} right now.` });
+    this.booking.add(key);
+    try {
+      return await this.bookOnce(tenant, courier, dto);
+    } finally {
+      this.booking.delete(key);
+    }
+  }
+
+  private async bookOnce(tenant: Tenant, courier: Courier, dto: BookShipmentDto) {
     const adapter = this.registry.get(courier);
 
     if (!dto.allowDuplicate) {
@@ -60,27 +75,35 @@ export class ShipmentsService {
       orderType: dto.orderType,
       pickupAddressCode: dto.pickupAddressCode,
       serviceCode: dto.serviceCode,
+      allowDuplicate: dto.allowDuplicate,
+      declaredValue: dto.declaredValue,
     });
 
-    const shipment = await this.prisma.shipment.create({
-      data: {
-        tenantId: tenant.id,
-        accountId: account.id,
-        courier,
-        trackingNumber: result.trackingNumber,
-        orderRef: dto.orderRef,
-        status: ShipmentStatus.CREATED,
-        rawStatus: 'Booked',
-        codAmount: dto.codAmount,
-        consigneeName: dto.consignee.name,
-        consigneePhone: dto.consignee.phone,
-        city: dto.consignee.city,
-        labelUrl: result.labelUrl,
-        bookingRaw: result.raw as Prisma.InputJsonValue,
-        events: { create: [{ status: ShipmentStatus.CREATED, rawStatus: 'Booked', occurredAt: new Date() }] },
-      },
-    });
-    return this.serialize(shipment);
+    try {
+      const shipment = await this.prisma.shipment.create({
+        data: {
+          tenantId: tenant.id,
+          accountId: account.id,
+          courier,
+          trackingNumber: result.trackingNumber,
+          orderRef: dto.orderRef,
+          status: ShipmentStatus.CREATED,
+          rawStatus: 'Booked',
+          codAmount: dto.codAmount,
+          consigneeName: dto.consignee.name,
+          consigneePhone: dto.consignee.phone,
+          city: dto.consignee.city,
+          labelUrl: result.labelUrl,
+          bookingRaw: result.raw as Prisma.InputJsonValue,
+          events: { create: [{ status: ShipmentStatus.CREATED, rawStatus: 'Booked', occurredAt: new Date() }] },
+        },
+      });
+      return this.serialize(shipment);
+    } catch (e) {
+      // The courier has the parcel. Saving it failed, but its tracking number must still reach the caller.
+      this.log.error(`${courier} booked ${result.trackingNumber} for "${dto.orderRef}" but it could not be saved: ${(e as Error).message}`);
+      return { id: null, courier, trackingNumber: result.trackingNumber, orderRef: dto.orderRef, status: ShipmentStatus.CREATED, labelUrl: result.labelUrl ?? null, saved: false };
+    }
   }
 
   // ------------------------------------------------------------------ read
@@ -180,6 +203,8 @@ export class ShipmentsService {
     if (s.isTerminal) throw new BadRequestException(`Shipment is already ${s.status} and cannot be cancelled`);
     const account = await this.accounts.get(tenant.id, s.accountId);
     const r = await this.registry.get(s.courier).cancel(this.accounts.toContext(account), s.trackingNumber);
+    // The courier answered but didn't confirm the cancel: the parcel is still live, so nothing is marked here.
+    if (!r.ok) throw new CourierError(s.courier, `Cancel not confirmed: ${r.message ?? 'the courier did not say it was cancelled'}`, { raw: r.raw });
     const prevStatus = s.status;
     const updated = await this.prisma.shipment.update({
       where: { id },

@@ -12,6 +12,15 @@ export const SYNC_QUEUE = 'shipment-sync';
 const MAX_AGE_DAYS = 90;
 const PER_ACCOUNT_BATCH = 500;
 
+/**
+ * One job per account at a time: the fixed id stops a second one while the first is waiting or running.
+ * The job must be removed as soon as it ends (done or given up), because BullMQ ignores a new job whose id
+ * still exists, and a kept one stopped the account from being synced again for about a day.
+ */
+export function syncJobOptions(accountId: string) {
+  return { jobId: `sync-${accountId}`, attempts: 3, backoff: { type: 'exponential' as const, delay: 30_000 }, removeOnComplete: true, removeOnFail: true };
+}
+
 /** Registers the repeating "scan" job. */
 @Injectable()
 export class SyncScheduler implements OnModuleInit {
@@ -65,7 +74,7 @@ export class SyncProcessor extends WorkerHost {
       },
     });
     for (const r of rows) {
-      await this.q.add('sync-account', { accountId: r.accountId }, { jobId: `sync-${r.accountId}`, attempts: 3, backoff: { type: 'exponential', delay: 30_000 }, removeOnComplete: 100, removeOnFail: 500 });
+      await this.q.add('sync-account', { accountId: r.accountId }, syncJobOptions(r.accountId));
     }
     return { accounts: rows.length };
   }

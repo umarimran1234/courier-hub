@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { Courier, ShipmentStatus } from '@prisma/client';
+import { createHash } from 'crypto';
 import {
   AccountContext,
   BookingInput,
@@ -20,11 +21,14 @@ import { TtlCache, chunk, normalizePkPhone, parseCourierDate, pick } from '../ut
  *  sandbox:    https://devconnect.tcscourier.com
  *  production: https://ociconnect.tcscourier.com
  *
- * Auth: GET /ecom/api/authentication/token  body {username,password}  -> accesstoken,
- *       then every E-COM call carries `accesstoken` in the JSON body.
- * Tracking: GET /tracking/api/Tracking/GetDynamicTrackDetail  body {consignee:[CN...]}  with Bearer token
- *       (from GET /auth/api/auth {clientId, clientsecret} when provided, else the E-COM accesstoken).
- * The guide uses GET requests that carry a JSON body — CourierHttp supports that.
+ * Auth has two layers:
+ *  1. GET /auth/api/auth?clientid&clientsecret -> result.accessToken. Sent as `Authorization: Bearer` on EVERY other call.
+ *  2. GET /ecom/api/authentication/token?username&password -> accesstoken. E-COM calls also carry `accesstoken`
+ *     (query string on GET, JSON body on POST). The tracking API needs only the bearer.
+ *
+ * The guide shows JSON bodies on GET calls, but the live gateway ignores them and reads the query string
+ * (checked on /auth/api/auth and /ecom/api/print/label), so every GET sends query parameters.
+ * Nothing here has been run with real TCS credentials yet.
  */
 const SANDBOX = 'https://devconnect.tcscourier.com';
 const PROD = 'https://ociconnect.tcscourier.com';
@@ -33,76 +37,119 @@ const MAX_COD = 250_000;
 @Injectable()
 export class TcsAdapter implements CourierAdapter {
   readonly courier = Courier.TCS;
-  readonly requiredCredentials = ['username', 'password', 'accountNo', 'costCenterCode', 'shipperName', 'shipperAddress', 'shipperCity', 'shipperMobile'];
+  readonly requiredCredentials = ['clientId', 'clientSecret', 'username', 'password', 'accountNo', 'costCenterCode', 'shipperName', 'shipperAddress', 'shipperCity', 'shipperMobile'];
   readonly capabilities: Capabilities = {
-    book: { supported: true, verified: true },
-    track: { supported: true, verified: true },
-    trackBulk: { supported: true, verified: true },
-    cancel: { supported: true, verified: true },
-    label: { supported: true, verified: true },
-    cities: { supported: true, verified: true },
+    book: { supported: true, verified: false },
+    track: { supported: true, verified: false },
+    trackBulk: { supported: true, verified: false },
+    cancel: { supported: true, verified: false },
+    label: { supported: true, verified: false },
+    cities: { supported: true, verified: false },
     webhook: { supported: false, verified: true },
-    paymentStatus: { supported: true, verified: true },
-    statusCatalog: { supported: true, verified: true },
+    paymentStatus: { supported: true, verified: false },
+    statusCatalog: { supported: true, verified: false },
   };
 
   private tokens = new TtlCache<string>(20 * 60 * 1000);
-  private bearer = new TtlCache<string>(20 * 60 * 1000);
+  private bearers = new TtlCache<string>(20 * 60 * 1000);
 
-  private host(ctx: AccountContext) {
+  private host(ctx: AccountContext): string {
     return ctx.credentials.baseUrl || (ctx.sandbox ? SANDBOX : PROD);
   }
   private http(ctx: AccountContext) {
-    return new CourierHttp('TCS', this.host(ctx), { 'Content-Type': 'application/json' });
+    return new CourierHttp('TCS', this.host(ctx), { 'Content-Type': 'application/json', Accept: 'application/json, application/pdf' });
   }
 
-  /** E-COM access token (cached). */
+  /** Tokens are cached per credential set, not per account id (credential checks run under a shared temporary id). */
+  private cacheKey(ctx: AccountContext, ...secrets: unknown[]): string {
+    return createHash('sha256').update(JSON.stringify([this.host(ctx), ...secrets])).digest('hex');
+  }
+
+  /** Gateway bearer token, required by every other endpoint. */
+  private async bearerToken(ctx: AccountContext, force = false): Promise<string> {
+    const { clientId, clientSecret } = ctx.credentials;
+    if (!clientId || !clientSecret) {
+      throw new CourierError('TCS', 'Unauthorized: clientId and clientSecret (issued by TCS) are required', { httpStatus: 401 });
+    }
+    const key = this.cacheKey(ctx, clientId, clientSecret);
+    if (!force) {
+      const c = this.bearers.get(key);
+      if (c) return c;
+    }
+    const res = await this.http(ctx).request({ method: 'GET', url: '/auth/api/auth', params: { clientid: String(clientId), clientsecret: String(clientSecret) } });
+    const body = asJson(res.data);
+    const token = pick(body?.result, 'accessToken');
+    if (!token) throw new CourierError('TCS', 'Unauthorized: TCS rejected clientId/clientSecret', { httpStatus: res.status, raw: body });
+    this.bearers.set(key, String(token));
+    return String(token);
+  }
+
+  /** E-COM access token (username/password). Refreshes the bearer once if the gateway rejects it. */
   private async accessToken(ctx: AccountContext, force = false): Promise<string> {
-    const key = `${ctx.id}:${ctx.sandbox}`;
+    const { username, password, clientId, clientSecret } = ctx.credentials;
+    const key = this.cacheKey(ctx, clientId, clientSecret, username, password);
     if (!force) {
       const c = this.tokens.get(key);
       if (c) return c;
     }
-    const res = await this.http(ctx).request({ method: 'GET', url: '/ecom/api/authentication/token', data: { username: ctx.credentials.username, password: ctx.credentials.password } });
-    const body = asJson(res.data);
-    const token = pick(body, 'accesstoken', 'accessToken');
-    if (!token) {
+    let attempt = 0;
+    for (;;) {
+      const bearer = await this.bearerToken(ctx, attempt > 0);
+      const res = await this.http(ctx).request({
+        method: 'GET',
+        url: '/ecom/api/authentication/token',
+        params: { username, password },
+        headers: { Authorization: `Bearer ${bearer}` },
+      });
+      const body = asJson(res.data);
+      const token = pick(body, 'accesstoken');
+      if (token) {
+        this.tokens.set(key, String(token));
+        return String(token);
+      }
+      if (attempt++ === 0 && res.status === 401) continue;
       throw new CourierError('TCS', `Unauthorized: ${pick(body, 'message') ?? 'could not obtain access token (check username/password)'}`, { httpStatus: res.status, raw: body });
     }
-    this.tokens.set(key, String(token));
-    return String(token);
   }
 
-  /** Bearer for the tracking API. */
-  private async bearerToken(ctx: AccountContext): Promise<string> {
-    const { clientId, clientSecret } = ctx.credentials;
-    if (!clientId || !clientSecret) return this.accessToken(ctx);
-    const key = `${ctx.id}:${ctx.sandbox}:b`;
-    const c = this.bearer.get(key);
-    if (c) return c;
-    const res = await this.http(ctx).request({ method: 'GET', url: '/auth/api/auth', data: { clientId: Number(clientId), clientsecret: clientSecret } });
-    const body = asJson(res.data);
-    const t = pick(body?.result, 'accessToken', 'accesstoken');
-    if (!t) throw new CourierError('TCS', 'Unauthorized: invalid clientId/clientSecret for tracking API', { raw: body });
-    this.bearer.set(key, String(t));
-    return String(t);
-  }
-
-  /** E-COM call with the accesstoken in the body; re-authenticates once on 401. */
-  private async ecom(ctx: AccountContext, method: 'GET' | 'POST', url: string, data: Record<string, any>, opts: { retries?: number; responseType?: 'json' | 'arraybuffer' } = {}) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const token = await this.accessToken(ctx, attempt > 0);
-      const res = await this.http(ctx).request({ method, url, data: { ...data, accesstoken: token } }, opts);
-      const body = opts.responseType === 'arraybuffer' ? null : asJson(res.data);
-      const unauthorized = res.status === 401 || String(pick(body, 'code')) === '401';
-      if (unauthorized && attempt === 0) continue;
-      if (unauthorized) throw new CourierError('TCS', `Unauthorized: ${pick(body, 'message') ?? 'token rejected'}`, { httpStatus: 401, raw: body });
-      return { res, body };
+  /**
+   * Authenticated call: bearer header always, plus `accesstoken` for E-COM endpoints.
+   * Re-authenticates once when a token is rejected.
+   */
+  private async call(
+    ctx: AccountContext,
+    method: 'GET' | 'POST',
+    url: string,
+    input: Record<string, any>,
+    opts: { ecom?: boolean; retries?: number; responseType?: 'json' | 'arraybuffer' } = {},
+  ) {
+    let attempt = 0;
+    for (;;) {
+      const force = attempt > 0;
+      const bearer = await this.bearerToken(ctx, force);
+      const payload = opts.ecom ? { ...input, accesstoken: await this.accessToken(ctx, force) } : input;
+      const res = await this.http(ctx).request(
+        { method, url, headers: { Authorization: `Bearer ${bearer}` }, ...(method === 'GET' ? { params: payload } : { data: payload }) },
+        { retries: opts.retries, responseType: opts.responseType },
+      );
+      const body = decodeBody(res.data);
+      const unauthorized = res.status === 401 || res.status === 403 || String(pick(body, 'code')) === '401' || String(pick(body, 'status')) === '401';
+      if (!unauthorized) return { res, body };
+      if (attempt++ > 0) throw new CourierError('TCS', `Unauthorized: ${pick(body, 'message') ?? 'token rejected'}`, { httpStatus: 401, raw: body });
     }
-    throw new CourierError('TCS', 'Authentication failed');
+  }
+
+  /** GET through `call` where any HTTP error or non-JSON answer is an error. */
+  private async read(ctx: AccountContext, url: string, params: Record<string, any>, what: string, ecom = true): Promise<any> {
+    const { res, body } = await this.call(ctx, 'GET', url, params, { ecom });
+    if (res.status >= 400 || !body || typeof body !== 'object') {
+      throw new CourierError('TCS', `${what} failed: ${pick(body, 'message', 'title') ?? `HTTP ${res.status}`}`, { httpStatus: res.status, raw: body });
+    }
+    return body;
   }
 
   async verifyCredentials(ctx: AccountContext): Promise<void> {
+    await this.bearerToken(ctx, true);
     await this.accessToken(ctx, true);
   }
 
@@ -110,12 +157,14 @@ export class TcsAdapter implements CourierAdapter {
     const c = ctx.credentials;
     if (input.codAmount > MAX_COD) throw new CourierError('TCS', `COD amount ${input.codAmount} exceeds the TCS maximum of ${MAX_COD}`, { retriable: false });
     const parts = input.consignee.name.trim().split(/\s+/);
-    const first = parts[0] || 'Customer';
-    const last = parts.length > 1 ? parts[parts.length - 1] : '';
-    const middle = parts.length > 2 ? parts.slice(1, -1).join(' ') : '-';
+    // TCS rejects first/middle names shorter than 3 characters, and middlename is mandatory.
+    const first = (parts[0] || 'Customer').padEnd(3, '.');
+    const last = parts.length > 1 ? parts[parts.length - 1] : undefined;
+    const middle = parts.slice(1, -1).join(' ').padEnd(3, '.');
     const weight = Math.max(0.5, input.weightKg);
 
     const payload = {
+      consignmentno: '',
       shipperinfo: {
         tcsaccount: String(c.accountNo),
         shippername: c.shipperName,
@@ -133,7 +182,7 @@ export class TcsAdapter implements CourierAdapter {
         countrycode: 'PK',
         countryname: 'Pakistan',
         cityname: input.consignee.city,
-        email: input.consignee.email || '',
+        email: input.consignee.email || undefined,
         mobile: normalizePkPhone(input.consignee.phone),
       },
       shipmentinfo: {
@@ -147,90 +196,84 @@ export class TcsAdapter implements CourierAdapter {
         declaredvalue: Math.round(input.codAmount),
         weightinkg: weight,
         pieces: input.pieces,
-        remarks: (input.remarks || '').slice(0, 500),
+        remarks: input.remarks?.slice(0, 500) || undefined,
         fragile: !!input.fragile,
         skus: [
           {
             description: (input.itemsDescription || `Order ${input.orderRef}`).slice(0, 200).padEnd(3, '-'),
             quantity: Math.max(1, input.pieces),
             weight,
+            uom: 'KG',
             unitprice: Math.max(1, Math.round(input.codAmount)),
           },
         ],
       },
     };
 
-    const { res, body } = await this.ecom(ctx, 'POST', '/ecom/api/booking/create', payload, { retries: 0 });
+    const { res, body } = await this.call(ctx, 'POST', '/ecom/api/booking/create', payload, { ecom: true, retries: 0 });
     const cn = pick(body, 'consignmentNo', 'consignmentno');
     const okResp = String(pick(body, 'response') ?? '').toUpperCase() === 'SUCCESS' || String(pick(body, 'code')) === '200';
     if (!cn || !okResp) {
       const errs = Array.isArray(body?.error) ? body.error.map((e: any) => pick(e, 'errorname', 'message')).join('; ') : '';
-      throw new CourierError('TCS', `Create booking failed: ${errs || pick(body, 'message') || `HTTP ${res.status}`}`, { raw: body, httpStatus: res.status });
+      // An accepted-looking or unreadable answer doesn't say the parcel wasn't booked.
+      const unclear = res.status < 400 && (okResp || !!cn || !body || typeof body !== 'object');
+      throw new CourierError('TCS', `Create booking failed: ${errs || pick(body, 'message') || `HTTP ${res.status}`}`, { raw: body, httpStatus: res.status, retriable: unclear });
     }
     return { trackingNumber: String(cn), raw: body };
   }
 
   async track(ctx: AccountContext, trackingNumber: string): Promise<TrackResult> {
-    const [r] = await this.trackMany(ctx, [trackingNumber]);
-    return r;
+    const body = await this.read(ctx, '/tracking/api/Tracking/GetDynamicTrackDetail', { consignee: trackingNumber }, 'Track', false);
+    return this.parseTracking(trackingNumber, body);
   }
 
+  /** One consignment per request, a few in parallel, so rows can never be attributed to the wrong parcel. */
   async trackMany(ctx: AccountContext, trackingNumbers: string[]): Promise<TrackResult[]> {
     const out: TrackResult[] = [];
-    for (const group of chunk(trackingNumbers, 20)) {
-      const bearer = await this.bearerToken(ctx);
-      const res = await this.http(ctx).request({
-        method: 'GET',
-        url: '/tracking/api/Tracking/GetDynamicTrackDetail',
-        data: { consignee: group },
-        headers: { Authorization: `Bearer ${bearer}` },
-      });
-      const body = asJson(res.data);
-      if (res.status === 401 || res.status === 403) throw new CourierError('TCS', 'Unauthorized for tracking API (check clientId/clientSecret or credentials)', { httpStatus: res.status, raw: body });
-      for (const tn of group) out.push(this.parseTracking(tn, body, group.length));
-    }
+    if (trackingNumbers.length) await this.bearerToken(ctx);
+    for (const group of chunk(trackingNumbers, 5)) out.push(...(await Promise.all(group.map((tn) => this.track(ctx, tn)))));
     return out;
   }
 
   async cancel(ctx: AccountContext, trackingNumber: string) {
-    const { res, body } = await this.ecom(ctx, 'POST', '/ecom/api/booking/cancel', { ConsignmentNumber: Number(trackingNumber) }, { retries: 0 });
+    const { res, body } = await this.call(ctx, 'POST', '/ecom/api/booking/cancel', { consignmentNumber: trackingNumber }, { ecom: true, retries: 0 });
     const msg = String(pick(body, 'message') ?? '');
-    const ok = res.status < 300 && !/fail|not|invalid|error|cannot/i.test(msg);
-    if (!ok) throw new CourierError('TCS', `Cancel failed: ${msg || `HTTP ${res.status}`}`, { raw: body });
+    const ok = res.status < 300 && /success/i.test(msg) && !/fail|unsuccess/i.test(msg);
+    if (!ok) throw new CourierError('TCS', `Cancel failed: ${msg || `HTTP ${res.status}`}`, { raw: body, httpStatus: res.status });
     return { ok: true, message: msg, raw: body };
   }
 
-  async getLabel(ctx: AccountContext, trackingNumber: string) {
-    const { res } = await this.ecom(ctx, 'GET', '/ecom/api/print/label', { consignmentno: trackingNumber, shipperdetail: 'true' }, { responseType: 'arraybuffer' });
-    const ct = String(res.headers?.['content-type'] ?? '');
-    if (!/pdf|octet/i.test(ct)) {
-      const text = Buffer.from(res.data as any).toString('utf8').slice(0, 300);
-      throw new CourierError('TCS', `Label not available: ${text}`, { httpStatus: res.status });
+  async getLabel(ctx: AccountContext, trackingNumber: string): Promise<{ contentType: string; data: Buffer } | { url: string }> {
+    const { res, body } = await this.call(ctx, 'GET', '/ecom/api/print/label', { consignmentno: trackingNumber, shipperdetail: 'true' }, { ecom: true, responseType: 'arraybuffer' });
+    if (res.status < 300 && /pdf|octet/i.test(String(res.headers?.['content-type'] ?? ''))) {
+      return { contentType: 'application/pdf', data: Buffer.from(res.data as any) };
     }
-    return { contentType: 'application/pdf', data: Buffer.from(res.data as any) };
+    const url = res.status < 300 ? String(pick(body, 'url') ?? '') : '';
+    if (/^https:\/\//i.test(url)) return { url };
+    const reason = pick(body, 'message') ?? (typeof body === 'string' ? body.slice(0, 300) : `HTTP ${res.status}`);
+    throw new CourierError('TCS', `Label not available: ${reason}`, { httpStatus: res.status });
   }
 
   async getCities(ctx: AccountContext): Promise<CityInfo[]> {
-    const { body } = await this.ecom(ctx, 'GET', '/ecom/api/setup/citylistbycountry', { countrycode: ['PK'] });
-    const list: any[] = Array.isArray(body?.data) ? body.data : [];
+    const body = await this.read(ctx, '/ecom/api/setup/citylistbycountry', { countrycode: 'PK' }, 'Get cities');
+    const list: any[] = Array.isArray(body.data) ? body.data : [];
     return list.map((c) => ({ id: String(pick(c, 'citycode') ?? ''), name: String(pick(c, 'cityname') ?? '') })).filter((c) => c.name);
   }
 
   async getPaymentStatus(ctx: AccountContext, trackingNumber: string) {
-    const { body } = await this.ecom(ctx, 'GET', '/ecom/api/Payment/status', { customerno: Number(ctx.credentials.accountNo), consignmentno: Number(trackingNumber) });
-    return body;
+    return this.read(ctx, '/ecom/api/Payment/status', { customerno: String(ctx.credentials.accountNo), consignmentno: trackingNumber }, 'Payment status');
   }
 
   async getStatusCatalog(ctx: AccountContext) {
-    const { body } = await this.ecom(ctx, 'GET', '/ecom/setup/deliverystatuslist', {});
-    return body;
+    // The guide prints this path without "/api"; the live gateway only knows it with "/api".
+    return this.read(ctx, '/ecom/api/setup/deliverystatuslist', {}, 'Delivery status list');
   }
 
   // ---------------------------------------------------------------- parsing
 
-  private parseTracking(trackingNumber: string, body: any, batchSize: number): TrackResult {
+  private parseTracking(trackingNumber: string, body: any): TrackResult {
     const norm = (v: any) => String(v ?? '').replace(/\s/g, '');
-    const mine = (row: any) => !batchSize || batchSize === 1 || !pick(row, 'consignmentno') || norm(pick(row, 'consignmentno')) === norm(trackingNumber);
+    const mine = (row: any) => !pick(row, 'consignmentno') || norm(pick(row, 'consignmentno')) === norm(trackingNumber);
 
     const shipment = (Array.isArray(body?.shipmentinfo) ? body.shipmentinfo : []).filter(mine);
     const checkpoints = (Array.isArray(body?.checkpoints) ? body.checkpoints : []).filter(mine);
@@ -265,7 +308,8 @@ export class TcsAdapter implements CourierAdapter {
 
     const cur = resolveCurrent(events);
     const delivered = events.filter((e) => e.status === ShipmentStatus.DELIVERED).sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime()).pop();
-    const receiver = delivery.map((d: any) => pick(d, 'recievedby')).filter(Boolean).pop();
+    const signed = delivery.filter((d: any) => pick(d, 'recievedby'));
+    const receiver = pick(signed.find((d: any) => pick(d, 'code') === 'OK') ?? signed[0], 'recievedby');
     return {
       trackingNumber,
       found: true,
@@ -277,6 +321,10 @@ export class TcsAdapter implements CourierAdapter {
       raw: body,
     };
   }
+}
+
+function decodeBody(data: any): any {
+  return Buffer.isBuffer(data) || data instanceof ArrayBuffer ? asJson(Buffer.from(data as any).toString('utf8')) : asJson(data);
 }
 
 function formatTcsDate(d: Date): string {

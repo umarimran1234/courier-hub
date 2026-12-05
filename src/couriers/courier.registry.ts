@@ -13,6 +13,8 @@ import { PathaoAdapter } from './adapters/pathao.adapter';
 import { BostaAdapter } from './adapters/bosta.adapter';
 import { ShiprocketAdapter } from './adapters/shiprocket.adapter';
 import { TranzoAdapter } from './adapters/tranzo.adapter';
+import { InstaworldAdapter } from './adapters/instaworld.adapter';
+import { TraxAdapter } from './adapters/trax.adapter';
 
 /**
  * Add a new courier = write one adapter class, add it to this constructor, and add the value to the Courier enum.
@@ -24,8 +26,9 @@ export class CourierRegistry {
   constructor(
     postex: PostexAdapter, leopards: LeopardsAdapter, tcs: TcsAdapter, fedex: FedexAdapter, dhl: DhlAdapter, aramex: AramexAdapter,
     ecourier: EcourierAdapter, redx: RedxAdapter, pathao: PathaoAdapter, bosta: BostaAdapter, shiprocket: ShiprocketAdapter, tranzo: TranzoAdapter,
+    instaworld: InstaworldAdapter, trax: TraxAdapter,
   ) {
-    this.adapters = new Map<Courier, CourierAdapter>([postex, leopards, tcs, fedex, dhl, aramex, ecourier, redx, pathao, bosta, shiprocket, tranzo].map((a) => [a.courier, a]));
+    this.adapters = new Map<Courier, CourierAdapter>([postex, leopards, tcs, fedex, dhl, aramex, ecourier, redx, pathao, bosta, shiprocket, tranzo, instaworld, trax].map((a) => [a.courier, a]));
   }
 
   get(courier: Courier): CourierAdapter {

@@ -7,9 +7,12 @@ export function normalizePkPhone(raw: string): string {
   return digits || raw.trim();
 }
 
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
 /**
  * Tolerant date parser for courier timestamps.
- * Handles ISO, "DD/MM/YYYY HH:mm(:ss)", "DD-MM-YYYY ...", "YYYY-MM-DD HH:mm", "Mon DD, YYYY" (+ optional separate time).
+ * Handles ISO, "DD/MM/YYYY HH:mm(:ss)", "DD-MM-YYYY ...", "YYYY-MM-DD HH:mm", "(Weekday) Mon DD, YYYY HH:mm" (+ optional separate time).
+ * Timestamps in these formats without a timezone are read as Pakistan time.
  */
 export function parseCourierDate(date?: string | null, time?: string | null): Date | undefined {
   if (!date) return undefined;
@@ -28,7 +31,7 @@ export function parseCourierDate(date?: string | null, time?: string | null): Da
     return new Date(Date.UTC(+y, +m - 1, +d, h - 5, +mm, +ss));
   }
 
-  const ymd = s.match(/^(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?$/i);
+  const ymd = s.match(/^(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(AM|PM)?)?$/i);
   if (ymd) {
     const [, y, m, d, hh = '0', mm = '0', ss = '0', ap] = ymd;
     let h = parseInt(hh, 10);
@@ -37,6 +40,19 @@ export function parseCourierDate(date?: string | null, time?: string | null): Da
       if (/am/i.test(ap) && h === 12) h = 0;
     }
     return new Date(Date.UTC(+y, +m - 1, +d, h - 5, +mm, +ss));
+  }
+
+  // TCS tracking: "Thursday Oct 17, 2024 12:58"
+  const named = s.match(/^(?:[a-z]+day,?\s+)?([a-z]{3})[a-z]*\.? (\d{1,2}), (\d{4})(?:[ ,]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?$/i);
+  const month = named ? MONTHS.indexOf(named[1].toLowerCase()) : -1;
+  if (named && month >= 0) {
+    const [, , d, y, hh = '0', mm = '0', ss = '0', ap] = named;
+    let h = parseInt(hh, 10);
+    if (ap) {
+      if (/pm/i.test(ap) && h < 12) h += 12;
+      if (/am/i.test(ap) && h === 12) h = 0;
+    }
+    return new Date(Date.UTC(+y, month, +d, h - 5, +mm, +ss));
   }
 
   const t = Date.parse(s);

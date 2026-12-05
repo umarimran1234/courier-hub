@@ -20,6 +20,8 @@ enum Courier {
   BOSTA
   SHIPROCKET
   TRANZO
+  INSTAWORLD
+  TRAX
 }
 
 enum ShipmentStatus {

@@ -4,8 +4,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ShipmentsService } from '../shipments/shipments.service';
 
 /**
- * Inbound courier push updates (currently Leopards Push API).
- * Give the courier this URL:  POST https://<host>/v1/webhooks/leopards/<account.webhookToken>
+ * Inbound courier push updates (Leopards Push API, Trax Shipment Status Subscription).
+ * Give the courier this URL:  POST https://<host>/v1/webhooks/<leopards|trax>/<account.webhookToken>
  * The unguessable per-account token authenticates the call.
  * Always answers 200 for well-formed requests so the courier does not retry-storm; unknown payloads are logged.
  */

@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { Courier, ShipmentStatus } from '@prisma/client';
 import {
   AccountContext,
@@ -23,12 +23,15 @@ import { chunk, normalizePkPhone, parseCourierDate, pick } from '../util';
  * parsed defensively (several aliases) because PostEx publishes no OpenAPI spec.
  */
 const BASE = 'https://api.postex.pk/services/integration/api/order';
+/** Third-party PostEx clients report a limit of 10 tracking numbers per bulk request. */
+const BULK_SIZE = 10;
 const NOT_FOUND_RE = /not found|no order|no record|invalid (tracking|order)|does not exist|no data/i;
 
 @Injectable()
 export class PostexAdapter implements CourierAdapter {
   readonly courier = Courier.POSTEX;
   readonly requiredCredentials = ['token'];
+  private readonly log = new Logger('PostEx');
   readonly capabilities: Capabilities = {
     book: { supported: true, verified: true },
     track: { supported: true, verified: false },
@@ -84,7 +87,8 @@ export class PostexAdapter implements CourierAdapter {
     const res = await this.http(ctx).request({ method: 'POST', url: '/v3/create-order', data: payload, headers: { 'Content-Type': 'application/json' } }, { retries: 0 });
     const body = this.body(res, 'Create order');
     const tn = pick(body?.dist, 'trackingNumber', 'tracking_number');
-    if (!tn) throw new CourierError('POSTEX', 'Create order succeeded but no tracking number was returned', { raw: body });
+    // Nobody can say the parcel wasn't booked, so the caller must not just try again.
+    if (!tn) throw new CourierError('POSTEX', 'Create order succeeded but no tracking number was returned', { retriable: true, raw: body });
     return { trackingNumber: String(tn), raw: body };
   }
 
@@ -100,27 +104,29 @@ export class PostexAdapter implements CourierAdapter {
     }
     const dist = pick(raw, 'dist', 'data', 'result');
     if (!dist) return this.notFound(trackingNumber, raw);
-    return this.parseTracking(trackingNumber, Array.isArray(dist) ? dist[0] : dist, raw);
+    return this.parseTracking(trackingNumber, this.unwrap(Array.isArray(dist) ? dist[0] : dist), raw);
   }
 
   async trackMany(ctx: AccountContext, trackingNumbers: string[]): Promise<TrackResult[]> {
     const out: TrackResult[] = [];
-    for (const group of chunk(trackingNumbers, 50)) {
+    for (const group of chunk(trackingNumbers, BULK_SIZE)) {
       let parsed: TrackResult[] | null = null;
       try {
-        // PostEx bulk tracking is a GET that carries a JSON body.
+        // The live API requires a `TrackingNumbers` request parameter (a JSON body is not accepted).
         const res = await this.http(ctx).request({
           method: 'GET',
           url: '/v1/track-bulk-order',
-          data: { trackingNumber: group },
-          headers: { 'Content-Type': 'application/json' },
+          params: { TrackingNumbers: group.join(',') },
         });
         const raw = asJson(res.data);
         const code = String(pick(raw, 'statusCode') ?? res.status);
         const dist = pick(raw, 'dist', 'data', 'result');
         if (code.startsWith('2') && Array.isArray(dist)) {
           const byTn = new Map<string, any>();
-          for (const d of dist) {
+          for (const row of dist) {
+            const d = this.unwrap(row);
+            // A row without any status (e.g. only an error message) counts as missing and is looked up on its own.
+            if (!pick(d, 'transactionStatus', 'orderStatus', 'status', 'transactionStatusHistory')) continue;
             const tn = pick(d, 'trackingNumber', 'tracking_number');
             if (tn) byTn.set(String(tn), d);
           }
@@ -136,6 +142,7 @@ export class PostexAdapter implements CourierAdapter {
         parsed = null;
       }
       if (!parsed) {
+        this.log.warn(`bulk tracking unusable, looking up ${group.length} parcel(s) one by one`);
         parsed = [];
         for (const tn of group) {
           try {
@@ -187,12 +194,17 @@ export class PostexAdapter implements CourierAdapter {
     return { trackingNumber, found: false, status: ShipmentStatus.UNKNOWN, rawStatus: 'NOT_FOUND', events: [], raw };
   }
 
+  /** Some PostEx responses nest the order fields under `trackingResponse`. */
+  private unwrap(row: any): any {
+    return row?.trackingResponse ? { ...row, ...row.trackingResponse } : row;
+  }
+
   private parseTracking(trackingNumber: string, d: any, raw: unknown): TrackResult {
     const history: any[] = pick(d, 'transactionStatusHistory', 'statusHistory', 'history', 'trackingHistory') ?? [];
     const events: TrackEvent[] = (Array.isArray(history) ? history : []).map((h, i) => {
       const rawStatus = String(pick(h, 'transactionStatusMessage', 'statusMessage', 'transactionStatus', 'status', 'message') ?? '');
       const code = pick(h, 'transactionStatusMessageCode', 'statusCode', 'code');
-      const when = parseCourierDate(pick(h, 'modifiedDatetime', 'updatedAt', 'dateTime', 'datetime', 'date', 'transactionDate'));
+      const when = parseCourierDate(pick(h, 'modifiedDatetime', 'updatedAt', 'createDatetime', 'createdDatetime', 'dateTime', 'datetime', 'date', 'transactionDate'));
       return {
         status: mapStatus(Courier.POSTEX, rawStatus, undefined).status,
         rawStatus: rawStatus + (code ? ` [${code}]` : ''),

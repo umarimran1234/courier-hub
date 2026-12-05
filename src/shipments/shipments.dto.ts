@@ -9,6 +9,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  Length,
   Max,
   Min,
   MinLength,
@@ -22,6 +23,11 @@ export class ConsigneeDto {
   @IsOptional() @IsString() email?: string;
   @IsString() @MinLength(5) address: string;
   @IsString() @MinLength(2) city: string;
+  /** Needed by couriers that route by it (Shiprocket: 6-digit PIN code). */
+  @IsOptional() @IsString() postalCode?: string;
+  @IsOptional() @IsString() state?: string;
+  /** ISO 3166 two-letter code. */
+  @IsOptional() @IsString() @Length(2, 2) country?: string;
 }
 
 export class BookShipmentDto {
@@ -38,6 +44,8 @@ export class BookShipmentDto {
   @IsOptional() @IsIn(['NORMAL', 'REVERSE', 'REPLACEMENT']) orderType?: 'NORMAL' | 'REVERSE' | 'REPLACEMENT';
   @IsOptional() @IsString() pickupAddressCode?: string;
   @IsOptional() @IsString() serviceCode?: string;
+  /** Value of the goods, for prepaid parcels where codAmount is 0 (Shiprocket order total). */
+  @IsOptional() @IsNumber() @Min(0) @Max(10_000_000) declaredValue?: number;
   /** By default a second booking for the same orderRef+courier is rejected to avoid double COD bookings. */
   @IsOptional() @IsBoolean() allowDuplicate?: boolean;
 }

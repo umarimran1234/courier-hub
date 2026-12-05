@@ -38,6 +38,27 @@ const CODE_OVERRIDES: Partial<Record<Courier, Record<string, ShipmentStatus>>> =
     CA: ShipmentStatus.CANCELLED,
     RS: ShipmentStatus.RETURN_IN_PROGRESS,
   },
+  // InstaWorld Merchant API v2 "PublicStatusCode": a frozen vocabulary (additive only), so exact codes are used.
+  // A code added later falls through to the text rules on its label.
+  INSTAWORLD: {
+    BOOKING_IN_PROCESS: ShipmentStatus.CREATED,
+    BOOKED: ShipmentStatus.CREATED,
+    PICKED_UP: ShipmentStatus.PICKED_UP,
+    IN_TRANSIT: ShipmentStatus.IN_TRANSIT,
+    OUT_FOR_DELIVERY: ShipmentStatus.OUT_FOR_DELIVERY,
+    DELIVERY_ATTEMPT_FAILED: ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
+    ACTION_REQUIRED: ShipmentStatus.ON_HOLD,
+    ON_HOLD: ShipmentStatus.ON_HOLD,
+    DELIVERED: ShipmentStatus.DELIVERED,
+    RTO_INITIATED: ShipmentStatus.RETURN_IN_PROGRESS,
+    RTO_IN_TRANSIT: ShipmentStatus.RETURN_IN_PROGRESS,
+    RTO_RECEIVED_AT_HUB: ShipmentStatus.RETURN_IN_PROGRESS, // back at the courier's hub, not yet with the shipper
+    RTO_RETURNED_TO_SHIPPER: ShipmentStatus.RETURNED,
+    CANCELLED: ShipmentStatus.CANCELLED,
+    CLAIM_IN_PROCESS: ShipmentStatus.ON_HOLD, // lost/damaged claim under review: not final yet
+    CLAIM_APPROVED: ShipmentStatus.LOST_OR_DAMAGED,
+    CLAIM_REJECTED: ShipmentStatus.UNKNOWN, // says nothing about where the parcel is; keeps the earlier status
+  },
   // DHL Shipment Tracking (Unified) API statusCode values.
   DHL: {
     'PRE-TRANSIT': ShipmentStatus.CREATED,
@@ -46,6 +67,20 @@ const CODE_OVERRIDES: Partial<Record<Courier, Record<string, ShipmentStatus>>> =
     FAILURE: ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
   },
 };
+
+/**
+ * Exact wording overrides, for texts the rules below would get wrong or miss. Keys are the text upper-cased with
+ * single spaces and " - " separators.
+ */
+const TEXT_OVERRIDES: Partial<Record<Courier, Record<string, ShipmentStatus>>> = {
+  // Trax (Sonic) tracking texts, from its API document.
+  TRAX: {
+    'SHIPMENT - ARRIVAL SERVICE CENTER': ShipmentStatus.PICKED_UP, // first scan after pickup, before "Arrived at Origin"
+    'REPLACEMENT - EXCHANGED': ShipmentStatus.DELIVERED,
+  },
+};
+
+const normText = (t: string) => t.toUpperCase().replace(/\s+/g, ' ').replace(/\s*-\s*/g, ' - ').trim();
 
 interface Rule {
   re: RegExp;
@@ -65,7 +100,7 @@ const RULES: Rule[] = [
 
   // Failed / unsuccessful delivery attempts.
   {
-    re: /un-?delivered|not delivered|undelivery|delivery (un)?successful|unsuccessful|attempt(ed)?|refus|no response|not available|not answer|incorrect address|wrong address|address (not|issue)|consignee (not|refus|unavail)|customer (not|refus|unavail)|closed|reschedul|re-?attempt|failed/i,
+    re: /un-?delivered|not delivered|unable to (be )?deliver|(could|can)(\s*not|n't)( be)? deliver|undelivery|delivery (was )?(not (completed|done|made)|incomplete)|delivery (un)?successful|unsuccessful|attempt(ed)?|refus|no response|not available|not answer|incorrect address|wrong address|address (not|issue)|consignee (not|refus|unavail)|customer (not|refus|unavail)|closed|reschedul|re-?attempt|failed/i,
     status: ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
   },
 
@@ -94,6 +129,48 @@ const RULES: Rule[] = [
   },
 ];
 
+/**
+ * A final status (delivered, returned, cancelled, lost) can't be taken back, so wording that only talks
+ * about one ("will be returned", "could not be delivered", "cancellation requested", "number missing") must
+ * not produce it. Each entry says what such wording really means; null means "no change of status", which
+ * is reported as unmatched so the history decides and the text shows up in the unmapped list.
+ */
+const NOT_FINAL: Partial<Record<ShipmentStatus, Array<{ re: RegExp; means: ShipmentStatus | null }>>> = {
+  [ShipmentStatus.DELIVERED]: [
+    {
+      re: /(could|can|did|was|has|have)(\s*not|n't)( been| be)? deliver|\bcannot( be)? deliver|unable to (be )?deliver|\bnot (yet )?(been )?deliver|delivery (was )?(not (completed|done|made)|incomplete|pending)|\bfail(ed)? to deliver/i,
+      means: ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
+    },
+    {
+      re: /(will|would|shall|to) be delivered|(expected|estimated|scheduled|due|planned) (to be |for )?deliver|delivery (is )?(expected|estimated|scheduled|planned)|to be delivered/i,
+      means: ShipmentStatus.IN_TRANSIT,
+    },
+  ],
+  [ShipmentStatus.RETURNED]: [
+    // A warning to the customer, not a return: the parcel is waiting to be collected.
+    { re: /(will|would|shall) be returned( to \w+)? if/i, means: ShipmentStatus.ON_HOLD },
+    {
+      re: /(will|would|shall|to) be returned|\bnot (yet )?(been )?returned|return(ed)?( to (origin|shipper|merchant|sender))?( is| has been)? (requested|request|initiated|pending|approved|scheduled|marked|in (progress|transit|process))|(request(ed)?|pending|initiated|ready|marked) (for |to )(be )?return|out for return|being returned/i,
+      means: ShipmentStatus.RETURN_IN_PROGRESS,
+    },
+  ],
+  [ShipmentStatus.CANCELLED]: [
+    // The attempt was called off, and the courier will try again.
+    { re: /re-?attempt|re-?schedul/i, means: ShipmentStatus.DELIVERY_ATTEMPT_FAILED },
+    {
+      re: /cancel(lation)? (is )?(requested|request|pending|initiated)|(request(ed)?|pending) (for |to )cancel|(will|would|shall|to) be cancell?ed|\bnot (yet )?(been )?cancell?ed/i,
+      means: null,
+    },
+  ],
+  [ShipmentStatus.LOST_OR_DAMAGED]: [
+    // Something about the delivery details is missing, not the parcel.
+    {
+      re: /(address|number|phone|contact|detail|information|info|landmark|document|cnic|name|house|street)s?( is| are)? (missing|incomplete)|missing (address|number|phone|contact|detail|information|info|landmark|document|cnic)/i,
+      means: ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
+    },
+  ],
+};
+
 export interface MapResult {
   status: ShipmentStatus;
   matched: boolean;
@@ -107,9 +184,14 @@ export function mapStatus(courier: Courier, raw: string | undefined | null, code
     return { status: CODE_OVERRIDES[courier]![c], matched: true };
   }
   if (!text) return { status: ShipmentStatus.UNKNOWN, matched: false };
+  const exact = TEXT_OVERRIDES[courier]?.[normText(text)];
+  if (exact) return { status: exact, matched: true };
 
   for (const rule of RULES) {
-    if (rule.re.test(text)) return { status: rule.status, matched: true };
+    if (!rule.re.test(text)) continue;
+    const instead = NOT_FINAL[rule.status]?.find((entry) => entry.re.test(text));
+    if (!instead) return { status: rule.status, matched: true };
+    return instead.means ? { status: instead.means, matched: true } : { status: ShipmentStatus.UNKNOWN, matched: false };
   }
   return { status: ShipmentStatus.UNKNOWN, matched: false };
 }

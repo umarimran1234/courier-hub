@@ -25,7 +25,13 @@ export interface BookingInput {
     email?: string;
     address: string;
     city: string;
+    postalCode?: string;
+    state?: string;
+    /** ISO 3166 two-letter code. */
+    country?: string;
   };
+  /** Value of the goods, for prepaid parcels where codAmount is 0. */
+  declaredValue?: number;
   /** Cash to collect. 0 for prepaid. */
   codAmount: number;
   weightKg: number;
@@ -36,8 +42,10 @@ export interface BookingInput {
   orderType?: 'NORMAL' | 'REVERSE' | 'REPLACEMENT';
   /** PostEx: pickupAddressCode. */
   pickupAddressCode?: string;
-  /** TCS: costCenterCode / serviceCode override. Leopards: shipment_type. */
+  /** TCS: costCenterCode / serviceCode override. Leopards: shipment_type. InstaWorld: courier name. */
   serviceCode?: string;
+  /** The caller knowingly wants a second parcel for the same orderRef (matters for couriers that de-duplicate retries). */
+  allowDuplicate?: boolean;
 }
 
 export interface BookingResult {
@@ -84,6 +92,16 @@ export interface Capabilities {
   statusCatalog: { supported: boolean; verified: boolean };
 }
 
+export interface SettlementQuery {
+  status?: string;
+  /** YYYY-MM-DD */
+  from?: string;
+  /** YYYY-MM-DD */
+  to?: string;
+  limit?: number;
+  cursor?: string;
+}
+
 export interface CourierAdapter {
   readonly courier: Courier;
   readonly capabilities: Capabilities;
@@ -100,6 +118,11 @@ export interface CourierAdapter {
   getPaymentStatus?(ctx: AccountContext, trackingNumber: string): Promise<unknown>;
   /** The courier's own list of status codes/names (where the API exposes one). */
   getStatusCatalog?(ctx: AccountContext): Promise<unknown>;
+  /** Who the credentials belong to and what they may do (InstaWorld: brand, key scopes, pickup locations, couriers). */
+  getAccountInfo?(ctx: AccountContext): Promise<unknown>;
+  /** COD settlements / invoices (InstaWorld). Cursor paginated; returns the courier's `{ data, meta }`. */
+  listSettlements?(ctx: AccountContext, q: SettlementQuery): Promise<unknown>;
+  listSettlementShipments?(ctx: AccountContext, invoiceNumber: string, q: SettlementQuery): Promise<unknown>;
   /** Parse a push/webhook payload. Return null if it does not contain a tracking update. */
   parseWebhook?(payload: any): { trackingNumber: string; rawStatus: string; occurredAt?: Date; note?: string } | null;
 }

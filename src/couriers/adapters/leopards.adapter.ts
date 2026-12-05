@@ -13,16 +13,18 @@ import {
 import { CourierError, NotSupportedError } from '../courier.errors';
 import { CourierHttp, asJson } from '../http-client';
 import { mapStatus, resolveCurrent } from '../status-mapper';
-import { TtlCache, chunk, matchCity, normalizePkPhone, parseCourierDate, pick } from '../util';
+import { TtlCache, chunk, normalizePkPhone, parseCourierDate, pick } from '../util';
 
 /**
  * Leopards (LCS) Merchant API.
  *  prod:    https://merchantapi.leopardscourier.com/api/
  *  staging: https://merchantapistaging.leopardscourier.com/api/
- * Auth: api_key + api_password sent with every request (query for GET, form for POST).
+ * Auth: api_key + api_password sent with every request.
+ * Every call is POSTed as JSON, as in the "eCom Merchant APIs V2" document, so the password never
+ * appears in a URL.
  *
- * book / track / cities are confirmed from the open-source client; cancel and the Push (webhook)
- * payload are NOT publicly documented -> marked verified:false.
+ * The Push (webhook) payload is NOT documented, and nothing here has been checked against a live account.
+ * The document spells the tracking history keys two ways (JSON vs XML sample), so both are read.
  */
 const PROD = 'https://merchantapi.leopardscourier.com/api/';
 const STAGING = 'https://merchantapistaging.leopardscourier.com/api/';
@@ -30,6 +32,16 @@ const STAGING = 'https://merchantapistaging.leopardscourier.com/api/';
 interface LcsCity extends CityInfo {
   id: string;
 }
+
+const AUTH_ERROR = /auth|invalid (api|key|password)|credential/i;
+/** A refusal that is only about the numbers asked for, e.g. "Invalid tracking number" or "No record found". */
+const UNKNOWN_NUMBER =
+  /(track(ing)?|\bcn\b|consignment|packet|shipment|record|data|result)[^.]{0,30}(not found|not exist|invalid)|\b(no|invalid)\s+(valid\s+)?(track|\bcn\b|consignment|packet|shipment|record|data|result)/i;
+
+const isOk = (body: any) => {
+  const st = pick(body, 'status');
+  return st === 1 || st === '1' || st === true;
+};
 
 @Injectable()
 export class LeopardsAdapter implements CourierAdapter {
@@ -59,12 +71,23 @@ export class LeopardsAdapter implements CourierAdapter {
 
   private ensureOk(body: any, what: string) {
     if (typeof body === 'string') throw new CourierError('LEOPARDS', `${what}: unexpected response (${body.slice(0, 120)})`, { raw: body });
-    const st = pick(body, 'status');
-    const ok = st === 1 || st === '1' || st === true;
-    if (!ok) {
+    if (!isOk(body)) {
       const err = pick(body, 'error', 'message');
       throw new CourierError('LEOPARDS', `${what} failed: ${typeof err === 'string' ? err : JSON.stringify(err ?? body)}`, { raw: body });
     }
+    return body;
+  }
+
+  /** A read (cities, tracking). Anything that isn't Leopards' own JSON answer is an error, never "no data". */
+  private async read(ctx: AccountContext, url: string, data: Record<string, unknown>, what: string) {
+    const res = await this.http(ctx).request({ method: 'POST', url, data: { ...this.auth(ctx), ...data } });
+    const body = asJson(res.data);
+    const readable = !!body && typeof body === 'object' && pick(body, 'status') !== undefined;
+    if (res.status === 401 || res.status === 403) {
+      const reason = readable ? pick(body, 'error', 'message') : undefined;
+      throw new CourierError('LEOPARDS', `Unauthorized: ${what} was refused (HTTP ${res.status})${reason ? `: ${reason}` : ''}`, { httpStatus: res.status, raw: body });
+    }
+    if (!readable) throw new CourierError('LEOPARDS', `${what}: Leopards sent an unreadable answer (HTTP ${res.status})`, { httpStatus: res.status, raw: body });
     return body;
   }
 
@@ -78,8 +101,7 @@ export class LeopardsAdapter implements CourierAdapter {
       const c = this.cityCache.get(key);
       if (c) return c;
     }
-    const res = await this.http(ctx).request({ method: 'GET', url: 'getAllCities/format/json/', params: this.auth(ctx) });
-    const body = this.ensureOk(asJson(res.data), 'Get cities');
+    const body = this.ensureOk(await this.read(ctx, 'getAllCities/format/json/', {}, 'Get cities'), 'Get cities');
     const list: any[] = Array.isArray(body.city_list) ? body.city_list : [];
     const cities: LcsCity[] = list
       .map((c) => ({ id: String(pick(c, 'id', 'city_id')), name: String(pick(c, 'name', 'city_name') ?? ''), extra: c }))
@@ -90,11 +112,17 @@ export class LeopardsAdapter implements CourierAdapter {
 
   private async resolveCity(ctx: AccountContext, name: string): Promise<LcsCity> {
     if (/^\d+$/.test(name.trim())) return { id: name.trim(), name };
+    // A parcel must not go to a city that merely looks like the one typed, so only the exact name counts.
+    const plain = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
     const cities = await this.getCities(ctx);
-    const hit = matchCity(cities, name);
+    const hit = cities.find((c) => !!plain(name) && plain(c.name) === plain(name));
     if (!hit) {
-      const sample = cities.filter((c) => c.name.toLowerCase().startsWith(name.trim().toLowerCase().slice(0, 2))).slice(0, 5).map((c) => c.name);
+      const sample = cities.filter((c) => plain(c.name).startsWith(plain(name).slice(0, 2))).slice(0, 5).map((c) => c.name);
       throw new CourierError('LEOPARDS', `Unknown destination city "${name}"${sample.length ? `. Did you mean: ${sample.join(', ')}?` : ''}`, { retriable: false });
+    }
+    const allowed = pick(hit.extra, 'allow_as_destination');
+    if (allowed === false || allowed === 0 || allowed === '0') {
+      throw new CourierError('LEOPARDS', `Leopards does not deliver to "${hit.name}"`, { retriable: false });
     }
     return hit;
   }
@@ -116,20 +144,23 @@ export class LeopardsAdapter implements CourierAdapter {
       shipment_phone: ctx.credentials.shipperPhone || 'self',
       shipment_address: ctx.credentials.shipperAddress || 'self',
       consignment_name_eng: input.consignee.name,
-      consignment_email: input.consignee.email || ctx.credentials.fallbackEmail || 'noemail@example.com',
+      consignment_email: input.consignee.email || ctx.credentials.fallbackEmail || '',
       consignment_phone: normalizePkPhone(input.consignee.phone),
       consignment_phone_two: input.consignee.phone2 ? normalizePkPhone(input.consignee.phone2) : '',
       consignment_address: input.consignee.address,
       special_instructions: input.remarks || input.itemsDescription || 'Handle with care',
       shipment_type: input.serviceCode || ctx.credentials.shipmentType || '',
     };
-    const res = await this.http(ctx).request(
-      { method: 'POST', url: 'bookPacket/format/json/', data: new URLSearchParams(Object.entries(form).map(([k, v]) => [k, String(v ?? '')])).toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } },
-      { retries: 0 },
-    );
-    const body = this.ensureOk(asJson(res.data), 'Book packet');
+    // Never retried: a second try could book the same parcel twice.
+    const res = await this.http(ctx).request({ method: 'POST', url: 'bookPacket/format/json/', data: form }, { retries: 0 });
+    const answer = asJson(res.data);
+    // An answer that can't be read doesn't say the parcel wasn't booked, so the caller must not just try again.
+    if (!answer || typeof answer !== 'object' || pick(answer, 'status') === undefined) {
+      throw new CourierError('LEOPARDS', `Book packet: Leopards sent an unreadable answer (HTTP ${res.status}). Check the Leopards portal before booking again.`, { retriable: true, raw: answer });
+    }
+    const body = this.ensureOk(answer, 'Book packet');
     const tn = pick(body, 'track_number', 'cn_number');
-    if (!tn) throw new CourierError('LEOPARDS', 'Booking succeeded but no track_number was returned', { raw: body });
+    if (!tn) throw new CourierError('LEOPARDS', 'Booking succeeded but no track_number was returned', { retriable: true, raw: body });
     return { trackingNumber: String(tn), labelUrl: pick(body, 'slip_link') ? String(pick(body, 'slip_link')) : undefined, raw: body };
   }
 
@@ -141,26 +172,23 @@ export class LeopardsAdapter implements CourierAdapter {
   async trackMany(ctx: AccountContext, trackingNumbers: string[]): Promise<TrackResult[]> {
     const results: TrackResult[] = [];
     for (const group of chunk(trackingNumbers, 25)) {
-      const res = await this.http(ctx).request({
-        method: 'GET',
-        url: 'trackBookedPacket/format/json/',
-        params: { ...this.auth(ctx), track_numbers: group.join(',') },
-      });
-      const body = asJson(res.data);
-      // Leopards answers status:0 with an error when none of the numbers are valid -> treat as not found.
-      const ok = body && typeof body === 'object' && (pick(body, 'status') === 1 || pick(body, 'status') === '1');
-      const list: any[] = ok ? (Array.isArray(body.packet_list) ? body.packet_list : body.packet_list ? [body.packet_list] : []) : [];
-      if (!ok && !list.length) {
-        const err = String(pick(body, 'error') ?? '');
-        if (/auth|invalid (api|key|password)|credential/i.test(err)) throw new CourierError('LEOPARDS', `Unauthorized: ${err}`, { raw: body });
+      const body = await this.read(ctx, 'trackBookedPacket/format/json/', { track_numbers: group.join(',') }, 'Tracking');
+      const ok = isOk(body);
+      if (!ok) {
+        // Only a refusal about the numbers themselves means "not found"; anything else is a real problem.
+        const err = pick(body, 'error', 'message');
+        const reason = typeof err === 'string' ? err : err ? JSON.stringify(err) : 'no reason given';
+        if (AUTH_ERROR.test(reason)) throw new CourierError('LEOPARDS', `Unauthorized: ${reason}`, { raw: body });
+        if (!UNKNOWN_NUMBER.test(reason)) throw new CourierError('LEOPARDS', `Tracking failed: ${reason}`, { raw: body });
       }
+      const list: any[] = ok ? (Array.isArray(body.packet_list) ? body.packet_list : body.packet_list ? [body.packet_list] : []) : [];
       const byTn = new Map<string, any>();
       for (const p of list) {
         const tn = pick(p, 'track_number', 'cn_number', 'tracking_number');
-        if (tn) byTn.set(String(tn), p);
+        if (tn) byTn.set(String(tn).toUpperCase(), p);
       }
       for (const tn of group) {
-        const p = byTn.get(tn);
+        const p = byTn.get(tn.toUpperCase());
         results.push(p ? this.parsePacket(tn, p, body) : { trackingNumber: tn, found: false, status: ShipmentStatus.UNKNOWN, rawStatus: 'NOT_FOUND', events: [], raw: body });
       }
     }
@@ -168,9 +196,8 @@ export class LeopardsAdapter implements CourierAdapter {
   }
 
   async cancel(ctx: AccountContext, trackingNumber: string) {
-    // NOTE: endpoint/param names taken from Leopards' public API list; not confirmed against a live account.
     const res = await this.http(ctx).request(
-      { method: 'POST', url: 'cancelBookedPackets/format/json/', data: new URLSearchParams({ ...this.auth(ctx), cn_numbers: trackingNumber } as any).toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } },
+      { method: 'POST', url: 'cancelBookedPackets/format/json/', data: { ...this.auth(ctx), cn_numbers: trackingNumber } },
       { retries: 0 },
     );
     const body = this.ensureOk(asJson(res.data), 'Cancel packet');
@@ -199,32 +226,42 @@ export class LeopardsAdapter implements CourierAdapter {
 
   private parsePacket(trackingNumber: string, p: any, raw: unknown): TrackResult {
     const detail: any[] = pick(p, 'Tracking Detail', 'tracking_detail', 'TrackingDetail', 'trackingDetails') ?? [];
-    const events: TrackEvent[] = (Array.isArray(detail) ? detail : []).map((d, i) => {
-      const rawStatus = String(pick(d, 'Status', 'status', 'Activity', 'activity') ?? '');
-      return {
+    // A step without a name or a readable date is left out rather than shown blank or dated 1970.
+    const steps = (Array.isArray(detail) ? detail : []).flatMap((d): { event: TrackEvent; receiver?: string }[] => {
+      const rawStatus = String(pick(d, 'Status', 'Staus', 'Activity') ?? '').trim();
+      const date = pick(d, 'Activity_Date', 'Activity Date', 'date');
+      const occurredAt = parseCourierDate(date, pick(d, 'Activity_Time', 'Activity Time', 'time')) ?? parseCourierDate(date);
+      if (!rawStatus || !occurredAt) return [];
+      const event: TrackEvent = {
         status: mapStatus(Courier.LEOPARDS, rawStatus).status,
         rawStatus,
-        occurredAt: parseCourierDate(pick(d, 'Activity_Date', 'activity_date', 'date'), pick(d, 'Activity_Time', 'activity_time', 'time')) ?? new Date(i),
-        location: pick(d, 'Location', 'location', 'City', 'city'),
-        note: pick(d, 'Reason', 'reason', 'Remarks', 'remarks'),
+        occurredAt,
+        location: pick(d, 'Location', 'City'),
+        note: pick(d, 'Reason', 'Remarks'),
       };
+      return [{ event, receiver: pick(d, 'Reciever_Name', 'Reciever Name', 'Receiver_Name', 'Receiver Name') }];
     });
+    const events = steps.map((s) => s.event);
 
     const headline = String(pick(p, 'booked_packet_status', 'status', 'packet_status') ?? '');
     const headMap = headline ? mapStatus(Courier.LEOPARDS, headline) : undefined;
     const cur = resolveCurrent(events);
     const status = headMap?.matched ? headMap.status : cur?.status ?? ShipmentStatus.UNKNOWN;
     const rawStatus = headline || cur?.rawStatus || '';
-    const delivered = events.filter((e) => e.status === ShipmentStatus.DELIVERED).sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime()).pop();
-    const lastEv = events.find((e) => /deliver/i.test(e.rawStatus) && e.note);
+
+    // Receiver and delivery time only exist for a delivered parcel. The packet's remarks field holds the
+    // receiver then, but a failure reason otherwise (the document spells it three ways).
+    const isDelivered = status === ShipmentStatus.DELIVERED;
+    const delivery = steps.filter((s) => s.event.status === ShipmentStatus.DELIVERED).sort((a, b) => a.event.occurredAt.getTime() - b.event.occurredAt.getTime()).pop();
+    const receiver = delivery?.receiver ?? pick(p, 'status_remarks', 'status_reamrks', 'stauts_remarks', 'Reciever_Name', 'receiver_name', 'received_by');
     return {
       trackingNumber,
       found: true,
       status,
       rawStatus,
       events,
-      deliveredAt: status === ShipmentStatus.DELIVERED ? delivered?.occurredAt : undefined,
-      receiverName: pick(p, 'Reciever_Name', 'receiver_name', 'received_by') ?? lastEv?.note,
+      deliveredAt: isDelivered ? delivery?.event.occurredAt ?? parseCourierDate(pick(p, 'activity_date', 'acitivity_date')) : undefined,
+      receiverName: isDelivered && receiver ? String(receiver) : undefined,
       raw,
     };
   }
