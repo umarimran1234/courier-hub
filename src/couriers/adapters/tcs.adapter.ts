@@ -210,6 +210,10 @@ export class TcsAdapter implements CourierAdapter {
       },
     };
 
+    // Log in first, so a failed login is not taken for a booking that may have gone through.
+    await this.bearerToken(ctx);
+    await this.accessToken(ctx);
+    input.onSubmit?.();
     const { res, body } = await this.call(ctx, 'POST', '/ecom/api/booking/create', payload, { ecom: true, retries: 0 });
     const cn = pick(body, 'consignmentNo', 'consignmentno');
     const okResp = String(pick(body, 'response') ?? '').toUpperCase() === 'SUCCESS' || String(pick(body, 'code')) === '200';

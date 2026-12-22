@@ -167,6 +167,8 @@ export class ShiprocketAdapter implements CourierAdapter {
     };
 
     // Never retried: Shiprocket refuses a repeated order_id, and a half-made order must be looked at, not redone.
+    await this.token(ctx); // a failed login is not a booking that may have gone through
+    input.onSubmit?.();
     const res = await this.call(ctx, { method: 'POST', url: '/shipments/create/forward-shipment', data: payload }, { retries: 0 });
     const body = res.data;
     if (!body || typeof body !== 'object') {

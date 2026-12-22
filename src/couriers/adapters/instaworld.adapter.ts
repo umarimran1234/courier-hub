@@ -59,6 +59,8 @@ function decode(data: any): any {
 
 @Injectable()
 export class InstaworldAdapter implements CourierAdapter {
+  /** The order number is the Idempotency-Key (except with allowDuplicate, which uses a fresh one). */
+  readonly retrySafeBooking = true;
   readonly courier = Courier.INSTAWORLD;
   /** Optional: `locationId` (default pickup location), `courier` (pin one of InstaWorld's couriers), `openParcelFeature`. */
   readonly requiredCredentials = ['apiKey'];
@@ -231,12 +233,28 @@ export class InstaworldAdapter implements CourierAdapter {
     // Same key + same body replays the first answer, so retrying after a timeout can't create a second parcel.
     // A caller that really wants another parcel for the same order (allowDuplicate) gets a fresh key.
     const idem = input.allowDuplicate ? `${input.orderRef}:${randomUUID().slice(0, 8)}` : input.orderRef;
-    const res = await this.send(ctx, 'Create shipment', {
-      method: 'POST',
-      url: '/shipments',
-      data: payload,
-      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idem.slice(0, 255) },
-    });
+    input.onSubmit?.();
+    const create = (key: string) =>
+      this.send(ctx, 'Create shipment', {
+        method: 'POST',
+        url: '/shipments',
+        data: payload,
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key.slice(0, 255) },
+      });
+    let res = await create(idem);
+
+    // InstaWorld repeats its FIRST answer for a repeated key, so the body still says BOOKED for a parcel that was
+    // cancelled since (the merchant cancelled it and booked the order again). Handing that number back would
+    // leave a parcel that will never be picked up, so look at the parcel itself. A live one is a genuine retry
+    // (kept: no second parcel); a cancelled one is dead, so the order is booked again under a fresh key. If the
+    // status can't be read, keep the replayed parcel rather than risk making a second one.
+    if (res.status >= 200 && res.status < 300 && String(res.headers?.['idempotent-replayed']) === 'true') {
+      const replayedNumber = pick(decode(res.data)?.data, 'tracking_number');
+      if (replayedNumber) {
+        const live = await this.track(ctx, String(replayedNumber)).catch(() => null);
+        if (live?.found && live.status === ShipmentStatus.CANCELLED) res = await create(`${input.orderRef}:${randomUUID().slice(0, 8)}`);
+      }
+    }
 
     if (res.status === 409) {
       const body = decode(res.data);
@@ -296,7 +314,8 @@ export class InstaworldAdapter implements CourierAdapter {
       events.push({
         status: mapStatus(Courier.INSTAWORLD, label, code).status,
         rawStatus: label,
-        occurredAt: iso(pick(e, 'occurred_at')) ?? iso(pick(e, 'recorded_at')) ?? new Date(i), // keep API order if undated
+        // The spec orders events by recorded_at (it only grows); occurred_at may be backdated, so it can't order them.
+        occurredAt: iso(pick(e, 'recorded_at')) ?? iso(pick(e, 'occurred_at')) ?? new Date(i), // keep API order if undated
         note: pick(e, 'courier_status_raw'),
       });
     });

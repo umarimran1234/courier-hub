@@ -1,9 +1,18 @@
-import { BadRequestException, Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { IsIn, IsOptional, IsString } from 'class-validator';
 import { Tenant } from '@prisma/client';
 import { AccountsService } from '../accounts/accounts.service';
 import { ApiKeyGuard, CurrentTenant } from '../auth/auth.guard';
 import { CourierRegistry } from './courier.registry';
-import { SettlementQuery } from './courier.types';
+import { ADVICE_ACTIONS, REATTEMPT_OPTIONS, SettlementQuery, ShipperAdviceReply } from './courier.types';
+
+class ShipperAdviceReplyDto implements ShipperAdviceReply {
+  @IsIn(ADVICE_ACTIONS) action: ShipperAdviceReply['action'];
+  @IsOptional() @IsIn(REATTEMPT_OPTIONS) reattempt?: ShipperAdviceReply['reattempt'];
+  @IsOptional() @IsString() address?: string;
+  @IsOptional() @IsString() phone?: string;
+  @IsOptional() @IsString() remarks?: string;
+}
 
 @Controller('v1/couriers')
 @UseGuards(ApiKeyGuard)
@@ -13,7 +22,7 @@ export class CouriersController {
   /** Supported couriers, the credentials each needs, and which features are verified vs. best-effort. */
   @Get()
   list() {
-    return this.registry.list().map((a) => ({ courier: a.courier, requiredCredentials: a.requiredCredentials, capabilities: a.capabilities }));
+    return this.registry.list().map((a) => ({ courier: a.courier, requiredCredentials: a.requiredCredentials, filledFromCourier: a.filledFromCourier ?? [], capabilities: a.capabilities }));
   }
 
   @Get(':courier/cities')
@@ -66,6 +75,36 @@ export class CouriersController {
     return adapter.listSettlementShipments(this.accounts.toContext(acc), invoice, query);
   }
 
+  /** Failed deliveries waiting for an instruction (M&P). Query: status=open|closed, from, to, trackingNumber. */
+  @Get(':courier/shipper-advices')
+  async shipperAdvices(@CurrentTenant() t: Tenant, @Param('courier') courier: string, @Query() q: Record<string, string>) {
+    const c = this.registry.parse(courier);
+    const adapter = this.registry.get(c);
+    if (!adapter.listShipperAdvices) throw new BadRequestException(`${c} does not offer shipper advice`);
+    if (q.status && !['open', 'closed'].includes(q.status)) throw new BadRequestException('status must be open or closed');
+    const { from, to } = this.settlementQuery(q);
+    const acc = await this.accounts.resolve(t.id, c, q.accountId);
+    const items = await adapter.listShipperAdvices(this.accounts.toContext(acc), { closed: q.status === 'closed', from, to, trackingNumber: q.trackingNumber });
+    return { count: items.length, items };
+  }
+
+  /** Tell the courier to hold, return or re-attempt. Also works for parcels booked outside this platform. */
+  @Post(':courier/shipper-advices/:trackingNumber')
+  @HttpCode(200)
+  async replyShipperAdvice(
+    @CurrentTenant() t: Tenant,
+    @Param('courier') courier: string,
+    @Param('trackingNumber') trackingNumber: string,
+    @Body() dto: ShipperAdviceReplyDto,
+    @Query('accountId') accountId?: string,
+  ) {
+    const c = this.registry.parse(courier);
+    const adapter = this.registry.get(c);
+    if (!adapter.replyShipperAdvice) throw new BadRequestException(`${c} does not offer shipper advice`);
+    const acc = await this.accounts.resolve(t.id, c, accountId);
+    return adapter.replyShipperAdvice(this.accounts.toContext(acc), trackingNumber, dto);
+  }
+
   private settlementQuery(q: Record<string, string>): SettlementQuery {
     const date = /^\d{4}-\d{2}-\d{2}$/;
     for (const k of ['from', 'to']) if (q[k] && !date.test(q[k])) throw new BadRequestException(`${k} must be YYYY-MM-DD`);
@@ -74,6 +113,6 @@ export class CouriersController {
       limit = Number(q.limit);
       if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new BadRequestException('limit must be a whole number from 1 to 200');
     }
-    return { status: q.status, from: q.from, to: q.to, limit, cursor: q.cursor };
+    return { status: q.status, from: q.from, to: q.to, limit, cursor: q.cursor, locationId: q.locationId };
   }
 }

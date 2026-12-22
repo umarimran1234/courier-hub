@@ -1,3 +1,5 @@
+import { BadRequestException } from '@nestjs/common';
+
 /** Normalise a Pakistani mobile number to 03XXXXXXXXX. Returns input trimmed if it can't be normalised. */
 export function normalizePkPhone(raw: string): string {
   const digits = (raw || '').replace(/[^\d+]/g, '');
@@ -115,4 +117,15 @@ export function parseIsoOrMsDate(v: unknown): Date | undefined {
   if (ms) return new Date(Number(ms[1]));
   const d = new Date(str);
   return isNaN(d.getTime()) ? undefined : d;
+}
+
+/** A `from`/`to` filter. A plain date (YYYY-MM-DD) is that whole day in Pakistan; a full timestamp is taken as it is. */
+export function dateRange(from?: string, to?: string): { gte?: Date; lte?: Date } {
+  const read = (value: string, time: string) => {
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(value);
+    const at = day || /^\d{4}-\d{2}-\d{2}T\d{2}:/.test(value) ? new Date(day ? `${value}T${time}+05:00` : value) : new Date(NaN);
+    if (Number.isNaN(at.getTime())) throw new BadRequestException('from and to must be dates as YYYY-MM-DD');
+    return at;
+  };
+  return { ...(from ? { gte: read(from, '00:00:00.000') } : {}), ...(to ? { lte: read(to, '23:59:59.999') } : {}) };
 }

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, UseGuards } from '@nestjs/common';
 import { Tenant } from '@prisma/client';
 import { IsBoolean, IsObject, IsOptional, IsString } from 'class-validator';
 import { ApiKeyGuard, CurrentTenant } from '../auth/auth.guard';
@@ -14,8 +14,16 @@ class CreateAccountDto {
   @IsObject() credentials: Record<string, any>;
 }
 
-class SetActiveDto {
-  @IsBoolean() active: boolean;
+class DiscoverDto {
+  @IsString() courier: string;
+  @IsOptional() @IsBoolean() sandbox?: boolean;
+  @IsObject() credentials: Record<string, any>;
+}
+
+class UpdateAccountDto {
+  @IsOptional() @IsBoolean() active?: boolean;
+  /** Only the fields that change. */
+  @IsOptional() @IsObject() credentials?: Record<string, any>;
 }
 
 @Controller('v1/accounts')
@@ -26,6 +34,13 @@ export class AccountsController {
   @Post()
   create(@CurrentTenant() t: Tenant, @Body() dto: CreateAccountDto) {
     return this.svc.create(t.id, { ...dto, courier: this.registry.parse(dto.courier) });
+  }
+
+  /** M&P: with username and password, list the accounts, sub-accounts and locations to choose from. */
+  @Post('discover')
+  @HttpCode(200)
+  discover(@Body() dto: DiscoverDto) {
+    return this.svc.discover(this.registry.parse(dto.courier), !!dto.sandbox, dto.credentials);
   }
 
   @Get()
@@ -39,8 +54,8 @@ export class AccountsController {
   }
 
   @Patch(':id')
-  setActive(@CurrentTenant() t: Tenant, @Param('id') id: string, @Body() dto: SetActiveDto) {
-    return this.svc.setActive(t.id, id, dto.active);
+  update(@CurrentTenant() t: Tenant, @Param('id') id: string, @Body() dto: UpdateAccountDto) {
+    return this.svc.update(t.id, id, dto);
   }
 
   @Delete(':id')

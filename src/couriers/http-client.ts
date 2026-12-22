@@ -1,5 +1,6 @@
 import axios, { AxiosInstance, AxiosRequestConfig } from 'axios';
 import { Logger } from '@nestjs/common';
+import { assertNotPrivateLiteral, guardedAxios } from '../common/public-url';
 import { CourierError } from './courier.errors';
 
 const breakers = new Map<string, { fails: number; openUntil: number }>();
@@ -10,16 +11,17 @@ const OPEN_MS = 60_000;
  * Thin axios wrapper used by every adapter:
  *  - 20s timeout
  *  - retries (2x, exponential backoff) on network errors / 5xx / 429
- *  - per-courier circuit breaker (5 consecutive failures -> 60s open)
+ *  - circuit breaker per courier server (5 consecutive failures -> 60s open)
  *  - GET requests may carry a JSON body (PostEx bulk track and TCS require it)
  */
 export class CourierHttp {
   private readonly log: Logger;
   private readonly ax: AxiosInstance;
 
-  constructor(private readonly courier: string, baseURL: string, defaultHeaders: Record<string, string> = {}) {
+  constructor(private readonly courier: string, private readonly baseURL: string, defaultHeaders: Record<string, string> = {}) {
     this.log = new Logger(`Http:${courier}`);
     this.ax = axios.create({
+      ...guardedAxios,
       baseURL,
       timeout: 20_000,
       headers: defaultHeaders,
@@ -29,15 +31,16 @@ export class CourierHttp {
 
   async request<T = any>(cfg: AxiosRequestConfig, opts: { retries?: number; responseType?: 'json' | 'arraybuffer' } = {}): Promise<{ status: number; data: T; headers: any }> {
     const retries = opts.retries ?? 2;
-    const key = this.courier;
+    const key = `${this.courier} ${this.baseURL}`;
     const br = breakers.get(key);
     if (br && br.openUntil > Date.now()) {
-      throw new CourierError(this.courier, 'Courier API temporarily unavailable (circuit open), try again shortly', { retriable: true });
+      throw new CourierError(this.courier, 'Courier API temporarily unavailable (circuit open), try again shortly', { retriable: true, notSent: true });
     }
 
     let lastErr: unknown;
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
+        assertNotPrivateLiteral(this.baseURL);
         const res = await this.ax.request<T>({ ...cfg, responseType: opts.responseType ?? 'json' });
         if (res.status >= 500 || res.status === 429) {
           lastErr = new CourierError(this.courier, `HTTP ${res.status}`, { retriable: true, httpStatus: res.status, raw: res.data });

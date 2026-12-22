@@ -31,7 +31,7 @@ export class ConsigneeDto {
 }
 
 export class BookShipmentDto {
-  @IsString() courier: string; // POSTEX | LEOPARDS | TCS
+  @IsString() courier: string; // POSTEX | LEOPARDS | TCS | MNP | ...
   @IsOptional() @IsString() accountId?: string;
   @IsString() @MinLength(1) orderRef: string;
   @ValidateNested() @Type(() => ConsigneeDto) consignee: ConsigneeDto;
@@ -50,6 +50,45 @@ export class BookShipmentDto {
   @IsOptional() @IsBoolean() allowDuplicate?: boolean;
 }
 
+export class BulkBookDto {
+  /** At most 25, so the request finishes before proxies give up on it. */
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(25) @ValidateNested({ each: true }) @Type(() => BookShipmentDto) items: BookShipmentDto[];
+}
+
+export class CreateLoadsheetDto {
+  @IsString() courier: string;
+  /** Leave out to take every parcel still waiting for pickup. */
+  @IsOptional() @IsArray() @ArrayMinSize(1) @ArrayMaxSize(200) @IsString({ each: true }) shipmentIds?: string[];
+  @IsOptional() @IsString() accountId?: string;
+  @IsOptional() @IsString() pickupLocationId?: string;
+  @IsOptional() @IsString() @Length(1, 60) riderName?: string;
+  @IsOptional() @IsString() @Length(1, 30) riderCode?: string;
+}
+
+/** Send exactly one of the two. */
+export class ResolveLoadsheetDto {
+  /** The number found in the courier portal. */
+  @IsOptional() @IsString() @Length(1, 40) loadsheetNumber?: string;
+  @IsOptional() @IsBoolean() notCreated?: boolean;
+}
+
+export class LabelsDto {
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(50) @IsString({ each: true }) ids: string[];
+}
+
+export class CancelShipmentDto {
+  /** M&P only: the location to void from, if not the one the parcel was booked from. */
+  @IsOptional() @IsString() pickupAddressCode?: string;
+}
+
+/** Send exactly one of the two. */
+export class ResolveBookingDto {
+  /** The number found in the courier portal. */
+  @IsOptional() @IsString() @Length(4, 40) trackingNumber?: string;
+  /** The portal shows no parcel for this order. */
+  @IsOptional() @IsBoolean() notBooked?: boolean;
+}
+
 export class TrackItemDto {
   @IsString() courier: string;
   @IsString() trackingNumber: string;
@@ -65,8 +104,17 @@ export class ListShipmentsQuery {
   @IsOptional() @IsString() status?: string;
   @IsOptional() @IsString() orderRef?: string;
   @IsOptional() @IsString() trackingNumber?: string;
+  /** PAID, or PENDING (delivered cash parcels not paid out yet). */
+  @IsOptional() @IsString() payment?: string;
   @IsOptional() @IsString() from?: string;
   @IsOptional() @IsString() to?: string;
   @IsOptional() @IsString() cursor?: string;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(200) limit?: number;
+}
+
+export class PaymentSummaryQuery {
+  @IsOptional() @IsString() courier?: string;
+  /** Delivery date, YYYY-MM-DD. */
+  @IsOptional() @IsString() from?: string;
+  @IsOptional() @IsString() to?: string;
 }

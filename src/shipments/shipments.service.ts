@@ -1,13 +1,17 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { Courier, Prisma, Shipment, ShipmentStatus, Tenant } from '@prisma/client';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Courier, PaymentState, Prisma, Shipment, ShipmentStatus, Tenant } from '@prisma/client';
 import { AccountsService } from '../accounts/accounts.service';
 import { CourierRegistry } from '../couriers/courier.registry';
-import { TERMINAL_STATUSES, TrackResult } from '../couriers/courier.types';
+import { ParcelDetails, PaymentInfo, StoredParcel, TERMINAL_STATUSES, TrackResult } from '../couriers/courier.types';
+import { LabelData, renderLabels } from '../couriers/label';
 import { CourierError } from '../couriers/courier.errors';
 import { mapStatus } from '../couriers/status-mapper';
+import { trackingLink } from '../couriers/tracking-link';
+import { dateRange } from '../couriers/util';
 import { NotifyService } from '../notify/notify.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { BookShipmentDto, ListShipmentsQuery, TrackBulkDto } from './shipments.dto';
+import { paymentUpdate, paymentView } from './payment';
+import { ListShipmentsQuery, PaymentSummaryQuery, TrackBulkDto } from './shipments.dto';
 
 type ShipmentWithEvents = Shipment & { events?: unknown[] };
 
@@ -23,87 +27,12 @@ export class ShipmentsService {
   ) {}
 
   serialize(s: ShipmentWithEvents) {
-    const { bookingRaw, ...rest } = s as any;
-    return rest;
-  }
-
-  // ------------------------------------------------------------------ book
-
-  /** Orders being booked right now, so a second request can't reach the courier before the first is stored. */
-  private booking = new Set<string>();
-
-  async book(tenant: Tenant, dto: BookShipmentDto) {
-    const courier = this.registry.parse(dto.courier);
-    const key = `${tenant.id}:${courier}:${dto.orderRef}`;
-    if (this.booking.has(key)) throw new ConflictException({ message: `Order "${dto.orderRef}" is being booked with ${courier} right now.` });
-    this.booking.add(key);
-    try {
-      return await this.bookOnce(tenant, courier, dto);
-    } finally {
-      this.booking.delete(key);
-    }
-  }
-
-  private async bookOnce(tenant: Tenant, courier: Courier, dto: BookShipmentDto) {
-    const adapter = this.registry.get(courier);
-
-    if (!dto.allowDuplicate) {
-      const dup = await this.prisma.shipment.findFirst({
-        where: { tenantId: tenant.id, courier, orderRef: dto.orderRef, status: { not: ShipmentStatus.CANCELLED } },
-      });
-      if (dup) {
-        throw new ConflictException({
-          message: `Order "${dto.orderRef}" is already booked with ${courier} (${dup.trackingNumber}). Pass allowDuplicate=true to book again.`,
-          shipmentId: dup.id,
-          trackingNumber: dup.trackingNumber,
-        });
-      }
-    }
-
-    const account = await this.accounts.resolve(tenant.id, courier, dto.accountId);
-    const ctx = this.accounts.toContext(account);
-
-    const result = await adapter.book(ctx, {
-      orderRef: dto.orderRef,
-      consignee: dto.consignee,
-      codAmount: dto.codAmount,
-      weightKg: dto.weightKg ?? 0.5,
-      pieces: dto.pieces ?? 1,
-      itemsDescription: dto.itemsDescription,
-      remarks: dto.remarks,
-      fragile: dto.fragile,
-      orderType: dto.orderType,
-      pickupAddressCode: dto.pickupAddressCode,
-      serviceCode: dto.serviceCode,
-      allowDuplicate: dto.allowDuplicate,
-      declaredValue: dto.declaredValue,
-    });
-
-    try {
-      const shipment = await this.prisma.shipment.create({
-        data: {
-          tenantId: tenant.id,
-          accountId: account.id,
-          courier,
-          trackingNumber: result.trackingNumber,
-          orderRef: dto.orderRef,
-          status: ShipmentStatus.CREATED,
-          rawStatus: 'Booked',
-          codAmount: dto.codAmount,
-          consigneeName: dto.consignee.name,
-          consigneePhone: dto.consignee.phone,
-          city: dto.consignee.city,
-          labelUrl: result.labelUrl,
-          bookingRaw: result.raw as Prisma.InputJsonValue,
-          events: { create: [{ status: ShipmentStatus.CREATED, rawStatus: 'Booked', occurredAt: new Date() }] },
-        },
-      });
-      return this.serialize(shipment);
-    } catch (e) {
-      // The courier has the parcel. Saving it failed, but its tracking number must still reach the caller.
-      this.log.error(`${courier} booked ${result.trackingNumber} for "${dto.orderRef}" but it could not be saved: ${(e as Error).message}`);
-      return { id: null, courier, trackingNumber: result.trackingNumber, orderRef: dto.orderRef, status: ShipmentStatus.CREATED, labelUrl: result.labelUrl ?? null, saved: false };
-    }
+    const { bookingRaw, courierMeta, paymentState, paidAmount, paidAt, paymentRef, feeAmount, paymentCheckedAt, paymentRaw, ...rest } = s as any;
+    return {
+      ...rest,
+      trackingLink: trackingLink(rest.courier, rest.trackingNumber),
+      payment: paymentView({ paymentState, paidAmount, paidAt, paymentRef, feeAmount, paymentCheckedAt, paymentRaw }),
+    };
   }
 
   // ------------------------------------------------------------------ read
@@ -124,10 +53,12 @@ export class ShipmentsService {
     }
     if (q.orderRef) where.orderRef = q.orderRef;
     if (q.trackingNumber) where.trackingNumber = q.trackingNumber;
-    if (q.from || q.to) {
-      where.createdAt = {};
-      if (q.from) (where.createdAt as any).gte = new Date(q.from);
-      if (q.to) (where.createdAt as any).lte = new Date(q.to);
+    if (q.from || q.to) where.createdAt = dateRange(q.from, q.to);
+    if (q.payment) {
+      const p = q.payment.toUpperCase();
+      if (p !== 'PAID' && p !== 'PENDING') throw new BadRequestException('payment must be PAID or PENDING');
+      // A delivered cash parcel the courier hasn't been asked about yet counts as pending.
+      where.AND = [p === 'PAID' ? { paymentState: PaymentState.PAID } : this.pendingWhere()];
     }
     const limit = q.limit ?? 50;
     const rows = await this.prisma.shipment.findMany({
@@ -141,26 +72,129 @@ export class ShipmentsService {
     return { items, nextCursor: hasMore ? items[items.length - 1].id : null };
   }
 
+  // ------------------------------------------------------------------ money
+
+  /** Delivered cash parcels the courier hasn't paid out (or hasn't been asked about yet). */
+  private pendingWhere(): Prisma.ShipmentWhereInput {
+    return { status: ShipmentStatus.DELIVERED, codAmount: { gt: 0 }, OR: [{ paymentState: null }, { paymentState: PaymentState.PENDING }] };
+  }
+
+  /** Save what the courier said about one parcel's money. `info` is empty when the courier had nothing to say. */
+  async applyPayment(shipment: Shipment, info?: PaymentInfo): Promise<Shipment> {
+    const data = paymentUpdate(shipment, info, true);
+    return this.prisma.shipment.update({ where: { id: shipment.id }, data });
+  }
+
+  /** Ask the courier about this parcel's money now and save the answer. */
+  async refreshPayment(tenant: Tenant, id: string) {
+    const s = await this.prisma.shipment.findFirst({ where: { id, tenantId: tenant.id } });
+    if (!s) throw new NotFoundException('Shipment not found');
+    const adapter = this.registry.get(s.courier);
+    if (!adapter.getPayments) throw new BadRequestException(`${s.courier} payments are not saved yet`);
+    if (s.status !== ShipmentStatus.DELIVERED) throw new BadRequestException('Cash is only due once the parcel is delivered');
+    const account = await this.accounts.forShipment(tenant.id, s.accountId, s.courier);
+    const [row] = await adapter.getPayments(this.accounts.toContext(account), [s.trackingNumber]);
+    const saved = await this.applyPayment(s, row?.payment);
+    return { found: !!row, payment: this.serialize(saved).payment };
+  }
+
+  /**
+   * COD money per courier, from what the couriers told us and we saved. `from`/`to` are the delivery date.
+   * Pending covers parcels not yet asked about too (`neverChecked` says how many).
+   */
+  async paymentSummary(tenant: Tenant, q: PaymentSummaryQuery) {
+    const where: Prisma.ShipmentWhereInput = { tenantId: tenant.id, status: ShipmentStatus.DELIVERED, codAmount: { gt: 0 } };
+    if (q.courier) where.courier = this.registry.parse(q.courier);
+    if (q.from || q.to) where.deliveredAt = dateRange(q.from, q.to);
+
+    const [groups, unchecked, charged, payouts, noAmount] = await Promise.all([
+      this.prisma.shipment.groupBy({
+        by: ['courier', 'paymentState'],
+        where,
+        _count: { _all: true },
+        _sum: { codAmount: true, paidAmount: true },
+        _min: { deliveredAt: true },
+      }),
+      this.prisma.shipment.groupBy({ by: ['courier'], where: { ...where, paymentCheckedAt: null, NOT: { paymentState: PaymentState.PAID } }, _count: { _all: true } }),
+      this.prisma.shipment.groupBy({ by: ['courier'], where: { tenantId: tenant.id, ...(q.courier ? { courier: where.courier } : {}), feeAmount: { not: null } }, _sum: { feeAmount: true } }),
+      this.prisma.shipment.groupBy({
+        by: ['courier', 'paymentRef'],
+        where: { ...where, paymentState: PaymentState.PAID, paymentRef: { not: null } },
+        _count: { _all: true },
+        _sum: { codAmount: true, paidAmount: true },
+        _max: { paidAt: true },
+        orderBy: { _max: { paidAt: 'desc' } },
+        take: 50,
+      }),
+      // PostEx says a parcel was paid but not how much.
+      this.prisma.shipment.groupBy({ by: ['courier'], where: { ...where, paymentState: PaymentState.PAID, paidAmount: null }, _count: { _all: true } }),
+    ]);
+
+    const couriers = new Map<string, any>();
+    const row = (c: Courier) => {
+      if (!couriers.has(c)) {
+        couriers.set(c, {
+          courier: c,
+          delivered: { parcels: 0, codAmount: 0 },
+          paid: { parcels: 0, codAmount: 0, paidAmount: 0, parcelsWithoutAmount: 0 },
+          pending: { parcels: 0, codAmount: 0, oldestDeliveredAt: null as Date | null, neverChecked: 0 },
+          courierFees: 0,
+        });
+      }
+      return couriers.get(c);
+    };
+    for (const g of groups) {
+      const r = row(g.courier);
+      const cod = g._sum.codAmount ?? 0;
+      r.delivered.parcels += g._count._all;
+      r.delivered.codAmount += cod;
+      if (g.paymentState === PaymentState.PAID) {
+        r.paid.parcels += g._count._all;
+        r.paid.codAmount += cod;
+        r.paid.paidAmount += g._sum.paidAmount ?? 0;
+      } else {
+        r.pending.parcels += g._count._all;
+        r.pending.codAmount += cod;
+        const oldest = g._min.deliveredAt;
+        if (oldest && (!r.pending.oldestDeliveredAt || oldest < r.pending.oldestDeliveredAt)) r.pending.oldestDeliveredAt = oldest;
+      }
+    }
+    for (const u of unchecked) row(u.courier).pending.neverChecked = u._count._all;
+    for (const n of noAmount) row(n.courier).paid.parcelsWithoutAmount = n._count._all;
+    for (const c of charged) if (couriers.has(c.courier)) row(c.courier).courierFees = Math.round((c._sum.feeAmount ?? 0) * 100) / 100;
+    const out = [...couriers.values()];
+    for (const r of out) {
+      r.paid.paidAmount = Math.round(r.paid.paidAmount * 100) / 100;
+    }
+    return {
+      couriers: out,
+      payouts: payouts.map((p) => ({ courier: p.courier, reference: p.paymentRef, paidAt: p._max.paidAt, parcels: p._count._all, codAmount: p._sum.codAmount ?? 0, paidAmount: p._sum.paidAmount })),
+    };
+  }
+
   // ------------------------------------------------------------------ track
 
   /** Track by courier + tracking number. Works for shipments booked outside this platform too. */
   async liveTrack(tenant: Tenant, courierInput: string, trackingNumber: string, accountId?: string) {
     const courier = this.registry.parse(courierInput);
     const existing = await this.prisma.shipment.findFirst({ where: { tenantId: tenant.id, courier, trackingNumber } });
-    const account = await this.accounts.resolve(tenant.id, courier, accountId ?? existing?.accountId);
+    const account =
+      !accountId && existing
+        ? await this.accounts.forShipment(tenant.id, existing.accountId, courier)
+        : await this.accounts.resolve(tenant.id, courier, accountId);
     const result = await this.registry.get(courier).track(this.accounts.toContext(account), trackingNumber);
 
     if (existing) {
       await this.applyTrackResult(existing, result);
       return { stored: true, ...(await this.get(tenant, existing.id)), live: this.liveView(result) };
     }
-    return { stored: false, courier, ...this.liveView(result) };
+    return { stored: false, courier, trackingLink: trackingLink(courier, trackingNumber), ...this.liveView(result) };
   }
 
   async refresh(tenant: Tenant, id: string) {
     const s = await this.prisma.shipment.findFirst({ where: { id, tenantId: tenant.id } });
     if (!s) throw new NotFoundException('Shipment not found');
-    const account = await this.accounts.get(tenant.id, s.accountId);
+    const account = await this.accounts.forShipment(tenant.id, s.accountId, s.courier);
     const result = await this.registry.get(s.courier).track(this.accounts.toContext(account), s.trackingNumber);
     await this.applyTrackResult(s, result);
     return this.get(tenant, id);
@@ -186,7 +220,7 @@ export class ShipmentsService {
           const r = results[i];
           const stored = await this.prisma.shipment.findFirst({ where: { tenantId: tenant.id, courier: g.courier, trackingNumber: g.items[i].tn } });
           if (stored) await this.applyTrackResult(stored, r);
-          out[g.items[i].idx] = { courier: g.courier, ...this.liveView(r), stored: !!stored, shipmentId: stored?.id };
+          out[g.items[i].idx] = { courier: g.courier, trackingLink: trackingLink(g.courier, g.items[i].tn), ...this.liveView(r), stored: !!stored, shipmentId: stored?.id };
         }
       } catch (e) {
         for (const i of g.items) out[i.idx] = { courier: g.courier, trackingNumber: i.tn, error: (e as Error).message };
@@ -197,12 +231,15 @@ export class ShipmentsService {
 
   // ------------------------------------------------------------------ cancel / label
 
-  async cancel(tenant: Tenant, id: string) {
+  async cancel(tenant: Tenant, id: string, pickupAddressCode?: string) {
     const s = await this.prisma.shipment.findFirst({ where: { id, tenantId: tenant.id } });
     if (!s) throw new NotFoundException('Shipment not found');
     if (s.isTerminal) throw new BadRequestException(`Shipment is already ${s.status} and cannot be cancelled`);
-    const account = await this.accounts.get(tenant.id, s.accountId);
-    const r = await this.registry.get(s.courier).cancel(this.accounts.toContext(account), s.trackingNumber);
+    const account = await this.accounts.forShipment(tenant.id, s.accountId, s.courier);
+    const r = await this.registry.get(s.courier).cancel(this.accounts.toContext(account), s.trackingNumber, {
+      meta: (s.courierMeta ?? undefined) as Record<string, string> | undefined,
+      pickupAddressCode,
+    });
     // The courier answered but didn't confirm the cancel: the parcel is still live, so nothing is marked here.
     if (!r.ok) throw new CourierError(s.courier, `Cancel not confirmed: ${r.message ?? 'the courier did not say it was cancelled'}`, { raw: r.raw });
     const prevStatus = s.status;
@@ -223,8 +260,46 @@ export class ShipmentsService {
     const s = await this.prisma.shipment.findFirst({ where: { id, tenantId: tenant.id } });
     if (!s) throw new NotFoundException('Shipment not found');
     if (s.labelUrl) return { url: s.labelUrl };
-    const account = await this.accounts.get(tenant.id, s.accountId);
-    return this.registry.get(s.courier).getLabel(this.accounts.toContext(account), s.trackingNumber);
+    const adapter = this.registry.get(s.courier);
+    const account = await this.accounts.forShipment(tenant.id, s.accountId, s.courier);
+    const ctx = this.accounts.toContext(account);
+    if (!adapter.labelData) return adapter.getLabel(ctx, s.trackingNumber);
+    if (s.status === ShipmentStatus.CANCELLED) throw new BadRequestException('This shipment is cancelled, so it has no label');
+    return { contentType: 'text/html; charset=utf-8', data: Buffer.from(renderLabels([await adapter.labelData(ctx, this.storedParcel(s))])) };
+  }
+
+  /**
+   * Labels we draw come back as one printable page; labels the courier hosts (Leopards, Shiprocket) as links.
+   * Parcels that have neither are listed with the reason.
+   */
+  async labels(tenant: Tenant, ids: string[]) {
+    const pages: LabelData[] = [];
+    const printed: string[] = [];
+    const skipped: { id: string; reason: string }[] = [];
+    const links: { id: string; trackingNumber: string; url: string }[] = [];
+    for (const id of [...new Set(ids)]) {
+      try {
+        const s = await this.prisma.shipment.findFirst({ where: { id, tenantId: tenant.id } });
+        if (!s) throw new NotFoundException('Shipment not found');
+        if (s.status === ShipmentStatus.CANCELLED) throw new BadRequestException('Cancelled');
+        if (s.labelUrl) {
+          links.push({ id, trackingNumber: s.trackingNumber, url: s.labelUrl });
+          continue;
+        }
+        const adapter = this.registry.get(s.courier);
+        if (!adapter.labelData) throw new BadRequestException(`${s.courier} labels can't be combined: open them one at a time`);
+        const account = await this.accounts.forShipment(tenant.id, s.accountId, s.courier);
+        pages.push(await adapter.labelData(this.accounts.toContext(account), this.storedParcel(s)));
+        printed.push(id);
+      } catch (e) {
+        skipped.push({ id, reason: (e as Error).message });
+      }
+    }
+    return { printed, links, skipped, html: pages.length ? renderLabels(pages) : null };
+  }
+
+  private storedParcel(s: Shipment): StoredParcel {
+    return { ...s, parcel: s.parcel as unknown as ParcelDetails | null, meta: s.courierMeta as Record<string, string> | null };
   }
 
   async paymentStatus(tenant: Tenant, id: string) {
@@ -232,8 +307,17 @@ export class ShipmentsService {
     if (!s) throw new NotFoundException('Shipment not found');
     const adapter = this.registry.get(s.courier);
     if (!adapter.getPaymentStatus) throw new BadRequestException(`${s.courier} does not expose COD payment status via API`);
-    const account = await this.accounts.get(tenant.id, s.accountId);
+    const account = await this.accounts.forShipment(tenant.id, s.accountId, s.courier);
     return adapter.getPaymentStatus(this.accounts.toContext(account), s.trackingNumber);
+  }
+
+  async proofOfDelivery(tenant: Tenant, id: string) {
+    const s = await this.prisma.shipment.findFirst({ where: { id, tenantId: tenant.id } });
+    if (!s) throw new NotFoundException('Shipment not found');
+    const adapter = this.registry.get(s.courier);
+    if (!adapter.getProofOfDelivery) throw new BadRequestException(`${s.courier} does not expose proof of delivery via API`);
+    const account = await this.accounts.forShipment(tenant.id, s.accountId, s.courier);
+    return { trackingNumber: s.trackingNumber, proofOfDelivery: await adapter.getProofOfDelivery(this.accounts.toContext(account), s.trackingNumber) };
   }
 
   // ------------------------------------------------------------------ shared: apply courier data
@@ -267,7 +351,7 @@ export class ShipmentsService {
           status: e.status,
           rawStatus: e.rawStatus.slice(0, 500),
           location: e.location,
-          note: e.note,
+          note: shipment.redactedAt ? null : e.note,
           occurredAt: e.occurredAt,
         })),
         skipDuplicates: true,
@@ -299,9 +383,12 @@ export class ShipmentsService {
         status: next,
         rawStatus: result.rawStatus || shipment.rawStatus,
         deliveredAt: result.deliveredAt ?? shipment.deliveredAt,
+        receiverName: (next === ShipmentStatus.DELIVERED && !shipment.redactedAt ? result.receiverName : undefined) ?? shipment.receiverName,
         isTerminal,
         lastSyncedAt: now,
         syncError: null,
+        // Money is only recorded once the parcel has ended (delivered, or returned with a reversal charge).
+        ...paymentUpdate({ ...shipment, status: next }, isTerminal ? result.payment : undefined, false, now),
       },
     });
     if (next !== prev) await this.emitChange(updated, prev);
@@ -309,15 +396,26 @@ export class ShipmentsService {
   }
 
   /** From a push/webhook: single event. */
-  async applyWebhookEvent(shipment: Shipment, ev: { rawStatus: string; occurredAt?: Date; note?: string }) {
+  async applyWebhookEvent(shipment: Shipment, ev: { rawStatus: string; occurredAt?: Date; note?: string; receiverName?: string }) {
     const status = mapStatus(shipment.courier, ev.rawStatus).status;
     const occurredAt = ev.occurredAt ?? new Date();
+    // Pushes can arrive late or out of order: an older step is added to the history but doesn't move the parcel back.
+    const newer = TERMINAL_STATUSES.includes(status)
+      ? null
+      : await this.prisma.shipmentEvent.findFirst({
+          where: {
+            shipmentId: shipment.id,
+            occurredAt: { gt: new Date(occurredAt.getTime() + 1000) },
+            status: { notIn: [ShipmentStatus.UNKNOWN, ShipmentStatus.CREATED] },
+          },
+        });
     return this.applyTrackResult(shipment, {
       trackingNumber: shipment.trackingNumber,
       found: true,
-      status,
-      rawStatus: ev.rawStatus,
+      status: newer ? shipment.status : status,
+      rawStatus: newer ? shipment.rawStatus ?? '' : ev.rawStatus,
       events: [{ status, rawStatus: ev.rawStatus, occurredAt, note: ev.note }],
+      receiverName: ev.receiverName,
       deliveredAt: status === ShipmentStatus.DELIVERED ? occurredAt : undefined,
       raw: ev,
     });
@@ -342,6 +440,7 @@ export class ShipmentsService {
             status: s.status,
             rawStatus: s.rawStatus,
             deliveredAt: s.deliveredAt,
+            receiverName: s.receiverName,
           },
         },
       });

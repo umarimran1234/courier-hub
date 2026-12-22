@@ -22,6 +22,17 @@ const CODE_OVERRIDES: Partial<Record<Courier, Record<string, ShipmentStatus>>> =
     DAE: ShipmentStatus.IN_TRANSIT,
     DFM: ShipmentStatus.IN_TRANSIT,
   },
+  // PostEx guide v4.1.9 §3.8.3 history codes. 0013 is "Attempt Made: <reason>": the reason is free text, so it must not
+  // decide the status (a reason saying "cancelled" or "return" would otherwise close the parcel). The "Returned" codes
+  // are left to the text, which gives the same answer.
+  POSTEX: {
+    '0001': ShipmentStatus.CREATED,
+    '0003': ShipmentStatus.IN_TRANSIT,
+    '0004': ShipmentStatus.IN_TRANSIT,
+    '0005': ShipmentStatus.DELIVERED,
+    '0008': ShipmentStatus.ON_HOLD,
+    '0013': ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
+  },
   // FedEx Track API derivedStatusCode / eventType codes.
   FEDEX: {
     OC: ShipmentStatus.CREATED,
@@ -59,6 +70,18 @@ const CODE_OVERRIDES: Partial<Record<Courier, Record<string, ShipmentStatus>>> =
     CLAIM_APPROVED: ShipmentStatus.LOST_OR_DAMAGED,
     CLAIM_REJECTED: ShipmentStatus.UNKNOWN, // says nothing about where the parcel is; keeps the earlier status
   },
+  // M&P COD API manual: the tracking texts it actually shows. Anything else falls through to the rules.
+  MNP: {
+    BOOKED: ShipmentStatus.CREATED,
+    BOOKING: ShipmentStatus.CREATED, // the M&P manual's tracking page shows "BOOKING"
+    DELIVERED: ShipmentStatus.DELIVERED,
+    'D-DELIVERED': ShipmentStatus.DELIVERED,
+    UNDELIVERED: ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
+    'RS-RETURN TO SHIPPER': ShipmentStatus.RETURNED,
+    VOID: ShipmentStatus.CANCELLED,
+    VOIDED: ShipmentStatus.CANCELLED, // the M&P manual's shipment list says "voided"
+    'CN MARKED VOID': ShipmentStatus.CANCELLED,
+  },
   // DHL Shipment Tracking (Unified) API statusCode values.
   DHL: {
     'PRE-TRANSIT': ShipmentStatus.CREATED,
@@ -77,6 +100,58 @@ const TEXT_OVERRIDES: Partial<Record<Courier, Record<string, ShipmentStatus>>> =
   TRAX: {
     'SHIPMENT - ARRIVAL SERVICE CENTER': ShipmentStatus.PICKED_UP, // first scan after pickup, before "Arrived at Origin"
     'REPLACEMENT - EXCHANGED': ShipmentStatus.DELIVERED,
+    // Appendix J: the shipper asked to stop the parcel and send it on again. It waits on that, so it needs a look.
+    'INTERCEPT - REBOOK': ShipmentStatus.ON_HOLD,
+    'SHIPMENT - INTERCEPT - REBOOK': ShipmentStatus.ON_HOLD,
+  },
+  // PostEx guide v4.1.9, history codes 3.8.3. The first entry (0001) means the parcel is still with the merchant, so it
+  // is not in transit yet, and the guide spells "on route" as "Package on Root".
+  POSTEX: {
+    "AT MERCHANT'S WAREHOUSE": ShipmentStatus.CREATED,
+    'AT MERCHANT\u2019S WAREHOUSE': ShipmentStatus.CREATED,
+    'AT MERCHANT WAREHOUSE': ShipmentStatus.CREATED,
+    'PACKAGE ON ROOT': ShipmentStatus.IN_TRANSIT,
+    'PACKAGE ON ROUTE': ShipmentStatus.IN_TRANSIT,
+  },
+  // Leopards Push API 1.0, "Shipment Journey": every status by name and by short code.
+  LEOPARDS: {
+    'CONSIGNMENT BOOKED': ShipmentStatus.PICKED_UP, // "Shipment Scanned In LCS Facility"
+    RC: ShipmentStatus.PICKED_UP,
+    'SHIPMENT PICKED': ShipmentStatus.PICKED_UP,
+    SP: ShipmentStatus.PICKED_UP,
+    'ASSIGNED TO COURIER': ShipmentStatus.OUT_FOR_DELIVERY,
+    // The tracking API's booked_packet_status spells it without the "-ed".
+    'ASSIGN TO COURIER': ShipmentStatus.OUT_FOR_DELIVERY,
+    AC: ShipmentStatus.OUT_FOR_DELIVERY,
+    // The merchant handed the parcel in at a Leopards counter: it is with the courier now.
+    'DROP OFF AT EXPRESS CENTER': ShipmentStatus.PICKED_UP,
+    DELIVERED: ShipmentStatus.DELIVERED,
+    DV: ShipmentStatus.DELIVERED,
+    'FIRST ATTEMPT IN FORWARD LEG': ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
+    PN1: ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
+    'SECOND ATTEMPT IN FORWARD LEG': ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
+    PN2: ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
+    'ARRIVED AT STATION': ShipmentStatus.IN_TRANSIT,
+    AR: ShipmentStatus.IN_TRANSIT,
+    DISPATCHED: ShipmentStatus.IN_TRANSIT,
+    DP: ShipmentStatus.IN_TRANSIT,
+    'READY FOR RETURN': ShipmentStatus.RETURN_IN_PROGRESS,
+    NR: ShipmentStatus.RETURN_IN_PROGRESS,
+    'BEING RETURN': ShipmentStatus.RETURN_IN_PROGRESS,
+    RO: ShipmentStatus.RETURN_IN_PROGRESS,
+    'FIRST ATTEMPT IN REVERSE LEG': ShipmentStatus.RETURN_IN_PROGRESS,
+    RN1: ShipmentStatus.RETURN_IN_PROGRESS,
+    'SECOND ATTEMPT IN REVERSE LEG': ShipmentStatus.RETURN_IN_PROGRESS,
+    RN2: ShipmentStatus.RETURN_IN_PROGRESS,
+    'RETURNED TO WAREHOUSE': ShipmentStatus.RETURNED,
+    RW: ShipmentStatus.RETURNED,
+    'RETURNED TO SHIPPER': ShipmentStatus.RETURNED,
+    RS: ShipmentStatus.RETURNED,
+    // Not a delivery to the customer. Their exact meaning is not documented, so nothing final is claimed.
+    'DELIVERED TO WAREHOUSE': ShipmentStatus.RETURN_IN_PROGRESS,
+    DW: ShipmentStatus.RETURN_IN_PROGRESS,
+    'DELIVERED TO VENDOR': ShipmentStatus.RETURN_IN_PROGRESS,
+    DR: ShipmentStatus.RETURN_IN_PROGRESS,
   },
 };
 
@@ -100,7 +175,7 @@ const RULES: Rule[] = [
 
   // Failed / unsuccessful delivery attempts.
   {
-    re: /un-?delivered|not delivered|unable to (be )?deliver|(could|can)(\s*not|n't)( be)? deliver|undelivery|delivery (was )?(not (completed|done|made)|incomplete)|delivery (un)?successful|unsuccessful|attempt(ed)?|refus|no response|not available|not answer|incorrect address|wrong address|address (not|issue)|consignee (not|refus|unavail)|customer (not|refus|unavail)|closed|reschedul|re-?attempt|failed/i,
+    re: /un-?delivered|not delivered|unable to (be )?deliver|(could|can)(\s*not|n't)( be)? deliver|undelivery|delivery (was )?(not (completed|done|made)|incomplete)|delivery (un)?successful|unsuccessful|attempt(ed)?|refus|no response|not available|not answer|incorrect address|wrong address|address (not|issue)|consignee (not|refus|unavail)|customer (not|refus|unavail)|non[- ]?service area|out of (service|coverage) area|closed|reschedul|re-?attempt|failed/i,
     status: ShipmentStatus.DELIVERY_ATTEMPT_FAILED,
   },
 
@@ -111,7 +186,7 @@ const RULES: Rule[] = [
     status: ShipmentStatus.ON_HOLD,
   },
 
-  { re: /out for delivery|\bofd\b|with (the )?(courier|rider)|rider assigned|assigned to (rider|courier)|dispatched for delivery|on (the )?way to (consignee|customer)|out-for-delivery/i, status: ShipmentStatus.OUT_FOR_DELIVERY },
+  { re: /out for delivery|\bofd\b|with (the )?(courier|rider)|rider assigned|assign(ed)? to (rider|courier)|dispatched for delivery|on (the )?way to (consignee|customer)|out-for-delivery/i, status: ShipmentStatus.OUT_FOR_DELIVERY },
 
   { re: /\bdelivered\b|shipment delivered|successfully delivered|delivery completed/i, status: ShipmentStatus.DELIVERED },
 
@@ -171,6 +246,18 @@ const NOT_FINAL: Partial<Record<ShipmentStatus, Array<{ re: RegExp; means: Shipm
   ],
 };
 
+/** Courier wording whose start fixes the status whatever follows it. */
+const HEAD_RULES: Partial<Record<Courier, Rule[]>> = {
+  // PostEx 0013 "Attempt Made: <reason>", for when the code isn't sent.
+  POSTEX: [{ re: /^\s*attempt(ed)? made\b/i, status: ShipmentStatus.DELIVERY_ATTEMPT_FAILED }],
+};
+
+/** Courier wording tried only when nothing else matched. */
+const FALLBACK_RULES: Partial<Record<Courier, Rule[]>> = {
+  // Return reasons shown in M&P's customer portal.
+  MNP: [{ re: /incomplete address|non[- ]service area|unable to locate|no such consignee|consignee shifted/i, status: ShipmentStatus.DELIVERY_ATTEMPT_FAILED }],
+};
+
 export interface MapResult {
   status: ShipmentStatus;
   matched: boolean;
@@ -184,8 +271,13 @@ export function mapStatus(courier: Courier, raw: string | undefined | null, code
     return { status: CODE_OVERRIDES[courier]![c], matched: true };
   }
   if (!text) return { status: ShipmentStatus.UNKNOWN, matched: false };
-  const exact = TEXT_OVERRIDES[courier]?.[normText(text)];
+  const overrides = TEXT_OVERRIDES[courier];
+  // Leopards' list writes some names with a remark, e.g. "Delivered to Vendor (Terminal Status)".
+  const exact = overrides?.[normText(text)] ?? overrides?.[normText(text.replace(/\([^)]*\)/g, ' '))];
   if (exact) return { status: exact, matched: true };
+  // A courier's wording with a free-text tail, decided by its fixed head before the tail can mislead the rules.
+  const head = HEAD_RULES[courier]?.find((rule) => rule.re.test(text));
+  if (head) return { status: head.status, matched: true };
 
   for (const rule of RULES) {
     if (!rule.re.test(text)) continue;
@@ -193,6 +285,8 @@ export function mapStatus(courier: Courier, raw: string | undefined | null, code
     if (!instead) return { status: rule.status, matched: true };
     return instead.means ? { status: instead.means, matched: true } : { status: ShipmentStatus.UNKNOWN, matched: false };
   }
+  const fallback = FALLBACK_RULES[courier]?.find((rule) => rule.re.test(text));
+  if (fallback) return { status: fallback.status, matched: true };
   return { status: ShipmentStatus.UNKNOWN, matched: false };
 }
 

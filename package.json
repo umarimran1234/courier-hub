@@ -6,9 +6,13 @@
     "build": "nest build",
     "start": "node dist/main.js",
     "start:dev": "nest start --watch",
+    "test": "jest",
+    "test:e2e": "jest --config jest.e2e.config.js --runInBand --forceExit",
+    "leopards:check": "nest build && node --env-file=.env scripts/leopards-check.js",
     "postinstall": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
-    "prisma:deploy": "prisma migrate deploy"
+    "prisma:deploy": "prisma migrate deploy",
+    "courier:check": "nest build && node --env-file=.env scripts/courier-check.js"
   },
   "dependencies": {
     "@nestjs/bullmq": "^10.2.3",

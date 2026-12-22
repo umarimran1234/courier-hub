@@ -7,10 +7,11 @@ import {
   Capabilities,
   CityInfo,
   CourierAdapter,
+  PaymentInfo,
   TrackEvent,
   TrackResult,
 } from '../courier.types';
-import { CourierError, NotSupportedError } from '../courier.errors';
+import { CourierError } from '../courier.errors';
 import { CourierHttp, asJson } from '../http-client';
 import { mapStatus, resolveCurrent } from '../status-mapper';
 import { chunk, normalizePkPhone, parseCourierDate, pick } from '../util';
@@ -19,10 +20,13 @@ import { chunk, normalizePkPhone, parseCourierDate, pick } from '../util';
  * PostEx Merchant API (v4.1.9). Base: https://api.postex.pk/services/integration/api/order
  * Auth: `token` header (merchant API key from the PostEx dashboard).
  *
- * Endpoint paths confirmed from public wrappers; the exact response field names for tracking are
- * parsed defensively (several aliases) because PostEx publishes no OpenAPI spec.
+ * Built from PostEx's "Merchant API Integration Guide" v4.1.9 (docs/postex-merchant-api-guide-v4.1.9.pdf). The guide's
+ * sample responses are loose, so tracking fields are still read defensively (several aliases).
+ * UAT host: https://stg-api.postex.pk (used when the account is marked sandbox).
  */
 const BASE = 'https://api.postex.pk/services/integration/api/order';
+/** The UAT host from the PostEx guide (v4.1.9), used when the account is marked as sandbox. */
+const UAT = 'https://stg-api.postex.pk/services/integration/api/order';
 /** Third-party PostEx clients report a limit of 10 tracking numbers per bulk request. */
 const BULK_SIZE = 10;
 const NOT_FOUND_RE = /not found|no order|no record|invalid (tracking|order)|does not exist|no data/i;
@@ -37,7 +41,7 @@ export class PostexAdapter implements CourierAdapter {
     track: { supported: true, verified: false },
     trackBulk: { supported: true, verified: false },
     cancel: { supported: true, verified: true },
-    label: { supported: false, verified: true },
+    label: { supported: true, verified: false },
     cities: { supported: true, verified: true },
     webhook: { supported: false, verified: true },
     paymentStatus: { supported: true, verified: true },
@@ -45,7 +49,7 @@ export class PostexAdapter implements CourierAdapter {
   };
 
   private http(ctx: AccountContext) {
-    return new CourierHttp('POSTEX', ctx.credentials.baseUrl || BASE, { token: String(ctx.credentials.token || '') });
+    return new CourierHttp('POSTEX', ctx.credentials.baseUrl || (ctx.sandbox ? UAT : BASE), { token: String(ctx.credentials.token || '') });
   }
 
   private body(res: { status: number; data: any }, what: string) {
@@ -76,6 +80,8 @@ export class PostexAdapter implements CourierAdapter {
       invoiceDivision: 1,
       invoicePayment: String(Math.round(input.codAmount)),
       items: input.pieces,
+      // Mandatory in the guide (3.5.2), in kilograms.
+      bookingWeight: Math.round(input.weightKg * 1000) / 1000,
       orderDetail: input.itemsDescription || `Order ${input.orderRef}`,
       orderRefNumber: input.orderRef,
       orderType,
@@ -83,7 +89,9 @@ export class PostexAdapter implements CourierAdapter {
       pickupAddressCode: input.pickupAddressCode || ctx.credentials.pickupAddressCode || '',
     };
     if (ctx.credentials.storeAddressCode) payload.storeAddressCode = ctx.credentials.storeAddressCode;
+    if (ctx.credentials.returnAddressCode) payload.returnAddressCode = ctx.credentials.returnAddressCode;
 
+    input.onSubmit?.();
     const res = await this.http(ctx).request({ method: 'POST', url: '/v3/create-order', data: payload, headers: { 'Content-Type': 'application/json' } }, { retries: 0 });
     const body = this.body(res, 'Create order');
     const tn = pick(body?.dist, 'trackingNumber', 'tracking_number');
@@ -164,9 +172,19 @@ export class PostexAdapter implements CourierAdapter {
     return { ok: true, message: String(pick(body, 'statusMessage') ?? 'Cancelled'), raw: body };
   }
 
-  async getLabel(): Promise<never> {
-    // PostEx airway-bill / load-sheet endpoints are not publicly documented.
-    throw new NotSupportedError('POSTEX', 'Label printing via API');
+  /** Airway bill (guide 3.10): GET /v1/getinvoice?trackingNumbers=CX-1,CX-2 answers with a PDF. */
+  async getLabel(ctx: AccountContext, trackingNumber: string): Promise<{ contentType: string; data: Buffer }> {
+    const res = await this.http(ctx).request({ method: 'GET', url: '/v1/getinvoice', params: { trackingNumbers: trackingNumber } }, { responseType: 'arraybuffer' });
+    const buf = Buffer.isBuffer(res.data) ? res.data : Buffer.from(res.data as ArrayBuffer);
+    if (buf.subarray(0, 4).toString('latin1') === '%PDF') return { contentType: 'application/pdf', data: buf };
+    let body: any;
+    try {
+      body = JSON.parse(buf.toString('utf8'));
+    } catch {
+      throw new CourierError('POSTEX', `Airway bill: PostEx sent no PDF (HTTP ${res.status})`, { httpStatus: res.status });
+    }
+    this.body({ status: res.status, data: body }, 'Airway bill');
+    throw new CourierError('POSTEX', 'Airway bill: PostEx answered without a PDF', { raw: body });
   }
 
   async getCities(ctx: AccountContext): Promise<CityInfo[]> {
@@ -181,6 +199,73 @@ export class PostexAdapter implements CourierAdapter {
   async getPaymentStatus(ctx: AccountContext, trackingNumber: string) {
     const res = await this.http(ctx).request({ method: 'GET', url: `/v1/payment-status/${encodeURIComponent(trackingNumber)}` });
     return this.body(res, 'Payment status');
+  }
+
+  /**
+   * Payment status (guide 3.14) for each parcel, one call each (the guide has no bulk version), four at a time.
+   * A parcel PostEx doesn't know is left out; a bad token stops the whole run.
+   */
+  async getPayments(ctx: AccountContext, trackingNumbers: string[]): Promise<{ trackingNumber: string; payment: PaymentInfo }[]> {
+    const out: { trackingNumber: string; payment: PaymentInfo }[] = [];
+    for (const group of chunk(trackingNumbers, 4)) {
+      const rows = await Promise.all(
+        group.map(async (tn) => {
+          try {
+            const res = await this.http(ctx).request({ method: 'GET', url: `/v1/payment-status/${encodeURIComponent(tn)}` });
+            return { trackingNumber: tn, payment: this.parsePayment(this.body(res, 'Payment status')?.dist) };
+          } catch (e) {
+            if (e instanceof CourierError && /Unauthorized/.test(e.message)) throw e;
+            this.log.warn(`payment status for ${tn} unavailable: ${(e as Error).message}`);
+            return null;
+          }
+        }),
+      );
+      out.push(...rows.filter((r): r is { trackingNumber: string; payment: PaymentInfo } => !!r));
+    }
+    return out;
+  }
+
+  /** Guide 3.14 reply: `settle` (paid out or not), `settlementDate`, and the upfront and reserve payment dates and receipts. */
+  private parsePayment(dist: any): PaymentInfo {
+    const flag = pick(dist, 'settle');
+    const paid = flag === true || String(flag).toLowerCase() === 'true';
+    const text = (v: unknown) => (String(v ?? '').trim() ? String(v).trim() : undefined);
+    const receipt1 = text(pick(dist, 'cprNumber_1'));
+    const receipt2 = text(pick(dist, 'cprNumber_2'));
+    return {
+      paid: paid ? true : undefined,
+      paidAt: paid ? parseCourierDate(pick(dist, 'settlementDate')) : undefined,
+      reference: receipt1 ?? receipt2,
+      detail: {
+        settled: flag === undefined ? undefined : paid,
+        settlementDate: text(pick(dist, 'settlementDate')),
+        upfrontPaymentDate: text(pick(dist, 'upfrontPaymentDate')),
+        reservePaymentDate: text(pick(dist, 'reservePaymentDate')),
+        receipt1,
+        receipt2,
+      },
+    };
+  }
+
+  /**
+   * Money fields on the order itself (guide 3.8). They are mostly zero; reversal fee and tax only appear when a
+   * delivered parcel was reversed, so they are kept as the courier's charges.
+   */
+  private paymentFromOrder(d: any): PaymentInfo | undefined {
+    const n = (key: string) => {
+      const v = Number(pick(d, key));
+      return Number.isFinite(v) && v !== 0 ? v : undefined;
+    };
+    const fee = (n('reversalFee') ?? 0) + (n('reversalTax') ?? 0);
+    const detail = {
+      upfrontPayment: n('upfrontPayment'),
+      reservePayment: n('reservePayment'),
+      balancePayment: n('balancePayment'),
+      reversalFee: n('reversalFee'),
+      reversalTax: n('reversalTax'),
+    };
+    if (Object.values(detail).every((v) => v === undefined)) return undefined;
+    return { fees: fee > 0 ? Math.round(fee * 100) / 100 : undefined, detail };
   }
 
   async getStatusCatalog(ctx: AccountContext) {
@@ -206,7 +291,8 @@ export class PostexAdapter implements CourierAdapter {
       const code = pick(h, 'transactionStatusMessageCode', 'statusCode', 'code');
       const when = parseCourierDate(pick(h, 'modifiedDatetime', 'updatedAt', 'createDatetime', 'createdDatetime', 'dateTime', 'datetime', 'date', 'transactionDate'));
       return {
-        status: mapStatus(Courier.POSTEX, rawStatus, undefined).status,
+        // The code decides: the text of 0013 ends in a free-text reason. Codes are four digits ("0013").
+        status: mapStatus(Courier.POSTEX, rawStatus, code != null && /^\d+$/.test(String(code).trim()) ? String(code).trim().padStart(4, '0') : code).status,
         rawStatus: rawStatus + (code ? ` [${code}]` : ''),
         occurredAt: when ?? new Date(i), // keep API order if unparsable
         note: pick(h, 'reason', 'remarks', 'note'),
@@ -229,6 +315,7 @@ export class PostexAdapter implements CourierAdapter {
       events,
       deliveredAt: status === ShipmentStatus.DELIVERED ? delivered?.occurredAt : undefined,
       receiverName: pick(d, 'receivedBy', 'receiverName'),
+      payment: this.paymentFromOrder(d),
       raw,
     };
   }

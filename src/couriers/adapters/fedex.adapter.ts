@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { Courier, ShipmentStatus } from '@prisma/client';
 import { AccountContext, BookingInput, BookingResult, Capabilities, CityInfo, CourierAdapter, TrackEvent, TrackResult } from '../courier.types';
 import { CourierError, NotSupportedError } from '../courier.errors';
@@ -43,7 +44,8 @@ export class FedexAdapter implements CourierAdapter {
   }
 
   private async token(ctx: AccountContext, force = false): Promise<string> {
-    const key = `${ctx.id}:${ctx.sandbox}`;
+    const { clientId, clientSecret, childKey, childSecret, baseUrl } = ctx.credentials;
+    const key = createHash('sha256').update(JSON.stringify([ctx.sandbox, baseUrl, clientId, clientSecret, childKey, childSecret])).digest('hex');
     if (!force) {
       const c = this.tokens.get(key);
       if (c) return c;

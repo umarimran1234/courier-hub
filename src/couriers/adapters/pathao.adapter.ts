@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { Courier, ShipmentStatus } from '@prisma/client';
 import { AccountContext, TrackResult } from '../courier.types';
 import { CourierError } from '../courier.errors';
@@ -28,7 +29,8 @@ export class PathaoAdapter extends TrackOnlyAdapter {
   }
 
   private async token(ctx: AccountContext, force = false): Promise<string> {
-    const key = `${ctx.id}:${ctx.credentials.clientId}`;
+    const c2 = ctx.credentials;
+    const key = createHash('sha256').update(JSON.stringify([this.base(ctx), c2.clientId, c2.clientSecret, c2.username, c2.password])).digest('hex');
     if (!force) {
       const c = this.tokens.get(key);
       if (c) return c;

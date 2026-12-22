@@ -91,9 +91,12 @@ export class TraxAdapter implements CourierAdapter {
 
   private refusal(body: any): string {
     const msg = pick(body, 'message', 'error') ?? 'no reason given';
-    const errors = body?.errors && typeof body.errors === 'object'
-      ? Object.entries(body.errors).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`).slice(0, 5).join('; ')
-      : '';
+    // Trax puts field errors in an object, and some business rules in a plain string.
+    const errors = typeof body?.errors === 'string'
+      ? body.errors.trim()
+      : body?.errors && typeof body.errors === 'object'
+        ? Object.entries(body.errors).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`).slice(0, 5).join('; ')
+        : '';
     return `${typeof msg === 'string' ? msg : JSON.stringify(msg)}${errors ? ` (${errors})` : ''}`;
   }
 
@@ -204,6 +207,9 @@ export class TraxAdapter implements CourierAdapter {
     if (input.orderRef.length > 100) throw new CourierError(C, 'orderRef is longer than the 100 characters Trax accepts', { retriable: false });
     const email = input.consignee.email || cr.fallbackEmail;
     if (!email) throw new CourierError(C, 'Trax needs an email for every parcel. Add fallbackEmail to the Trax account (used when the order has none)', { retriable: false });
+    // Trax refuses a prepaid parcel (COD 0) unless parcel_value is greater than 0.
+    const parcelValue = Math.round(input.declaredValue && input.declaredValue > 0 ? input.declaredValue : input.codAmount);
+    if (!(parcelValue > 0)) throw new CourierError(C, 'Trax needs the goods value for a prepaid parcel. Set declaredValue.', { retriable: false });
 
     const modeId = digits(input.serviceCode) ? String(input.serviceCode).trim() : digits(cr.shippingModeId) ? String(cr.shippingModeId) : '1';
     const chargesModeId = digits(cr.chargesModeId) ? Number(cr.chargesModeId) : 4;
@@ -231,6 +237,7 @@ export class TraxAdapter implements CourierAdapter {
       shipping_mode_id: Number(modeId),
       ...(modeId === '4' ? { same_day_timing_id: 2 } : {}),
       amount: Math.round(input.codAmount),
+      parcel_value: parcelValue,
       payment_mode_id: input.codAmount > 0 ? 1 : 4, // 1 COD, 4 Prepaid
       charges_mode_id: chargesModeId,
       ...(digits(cr.deliveryTypeId) ? { delivery_type_id: Number(cr.deliveryTypeId) } : chargesModeId === 3 ? { delivery_type_id: 1 } : {}),
@@ -239,6 +246,7 @@ export class TraxAdapter implements CourierAdapter {
     };
 
     // Never retried: a second try could book the same parcel twice.
+    input.onSubmit?.();
     const res = await this.http(ctx).request({ method: 'POST', url: '/shipment/book', data: payload, headers: { 'Content-Type': 'application/json' } }, { retries: 0 });
     const answer = asJson(res.data);
     // An answer that can't be read doesn't say the parcel wasn't booked, so the caller must not just try again.

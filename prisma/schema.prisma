@@ -11,6 +11,7 @@ enum Courier {
   POSTEX
   LEOPARDS
   TCS
+  MNP
   FEDEX
   DHL
   ARAMEX
@@ -49,6 +50,8 @@ model Tenant {
   createdAt     DateTime        @default(now())
   accounts      CourierAccount[]
   shipments     Shipment[]
+  attempts      BookingAttempt[]
+  loadsheets    Loadsheet[]
 }
 
 /// A tenant's own credentials for one courier (encrypted at rest).
@@ -62,6 +65,8 @@ model CourierAccount {
   active         Boolean    @default(true)
   webhookToken   String     @unique @default(cuid())
   createdAt      DateTime   @default(now())
+  /// Set when the merchant deletes an account that has shipments: the row stays for their history, the credentials are erased.
+  deletedAt      DateTime?
   tenant         Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   shipments      Shipment[]
 
@@ -84,20 +89,51 @@ model Shipment {
   city           String?
   labelUrl       String?
   deliveredAt    DateTime?
+  receiverName   String?
   lastSyncedAt   DateTime?
   syncError      String?
   isTerminal     Boolean         @default(false)
   bookingRaw     Json?
+  /// What the courier needs again later, e.g. the M&P pickup location the parcel was booked from.
+  courierMeta    Json?
+  /// Address, pieces and weight as booked, for drawing the label.
+  parcel         Json?
+  loadsheetId    String?
+  /// When the customer's personal data was erased on request. Nothing personal is saved again after that.
+  redactedAt     DateTime?
+  /// COD money, as the courier reports it. Only set for delivered cash-on-delivery parcels (see src/shipments/payment.ts).
+  paymentState   PaymentState?
+  /// What the courier says it paid out for this parcel. Null when the courier doesn't give an amount (PostEx).
+  paidAmount     Float?
+  paidAt         DateTime?
+  /// The courier's payout number: M&P PaymentID, PostEx cash payment receipt.
+  paymentRef     String?
+  /// The courier's own charges for this parcel, where it tells us.
+  feeAmount      Float?
+  /// Last time the courier was asked about this parcel's payment.
+  paymentCheckedAt DateTime?
+  /// The payment fields exactly as the courier sent them.
+  paymentRaw     Json?
+  loadsheet      Loadsheet?      @relation(fields: [loadsheetId], references: [id], onDelete: SetNull)
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
   tenant         Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  account        CourierAccount  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  // NoAction: an account with shipments can't be deleted by itself, but deleting a whole tenant still works.
+  account        CourierAccount  @relation(fields: [accountId], references: [id], onDelete: NoAction)
   events         ShipmentEvent[]
 
   @@unique([tenantId, courier, trackingNumber])
   @@index([tenantId, status])
   @@index([isTerminal, lastSyncedAt])
   @@index([orderRef])
+  @@index([loadsheetId])
+  @@index([tenantId, paymentState])
+}
+
+enum PaymentState {
+  /// Delivered, and the courier hasn't paid it out yet (as far as we know).
+  PENDING
+  PAID
 }
 
 model ShipmentEvent {
@@ -113,6 +149,56 @@ model ShipmentEvent {
 
   @@unique([shipmentId, occurredAt, rawStatus])
   @@index([shipmentId, occurredAt])
+}
+
+/// The merchant's handover list to the rider.
+model Loadsheet {
+  id        String     @id @default(cuid())
+  tenantId  String
+  accountId String
+  courier   Courier
+  riderName String?
+  riderCode String?
+  /// The courier's own loadsheet number, where the courier makes the sheet (Leopards).
+  courierRef String?
+  /// False while nobody knows whether the courier made the sheet (its reply was lost).
+  confirmed Boolean    @default(true)
+  createdAt DateTime   @default(now())
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  shipments Shipment[]
+
+  @@index([tenantId, createdAt])
+}
+
+enum BookingState {
+  PENDING
+  BOOKED
+  FAILED
+  UNKNOWN
+}
+
+/// Written before the courier is called, so a booking that times out is not forgotten.
+model BookingAttempt {
+  id             String       @id @default(cuid())
+  tenantId       String
+  accountId      String
+  courier        Courier
+  orderRef       String
+  state          BookingState @default(PENDING)
+  /// tenant:courier:orderRef while PENDING or UNKNOWN, else null. Unique, so only one can be open per order.
+  lockKey        String?      @unique
+  trackingNumber String?
+  labelUrl       String?
+  courierMeta    Json?
+  /// The order fields needed to create the shipment if it is confirmed by hand.
+  details        Json
+  error          String?
+  shipmentId     String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  tenant         Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, state])
 }
 
 /// Raw courier statuses the mapper could not classify. Review and extend the mapping.

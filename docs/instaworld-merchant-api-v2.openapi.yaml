@@ -1,0 +1,808 @@
+openapi: 3.0.3
+info:
+  title: InstaWorld Merchant API
+  version: "2.0.0"
+  description: |
+    Programmatic access to your InstaWorld shipments for merchants on the InstaWorld portal.
+
+    **New to the API?** Watch the [video walkthrough](https://www.loom.com/share/f3552e1d99d94ad5b1461bc34d37d79d) — it covers creating a key in the
+    portal, your first call and the recommended sync flow.
+
+    ## Base URL
+    `https://one-be.instaworld.pk/merchant-api/v2`
+
+    ## Authentication
+    Send your API key in the `Authorization` header on every call:
+
+        Authorization: Bearer iw_...
+
+    Create your keys yourself in the InstaWorld portal → **API Access** (no approval needed once
+    your account has access; your account password is asked for). A key is shown **once** — not
+    even InstaWorld can see it afterwards; if it is lost, rotate it. Up to 3 active keys per
+    account. A key is **brand-wide** (sees every pickup location; `location_id` is required when
+    creating a shipment). A **location-bound** key (scoped to one pickup location; `location_id`
+    optional, defaults to that location) can be issued on request for least-privilege cases. Call
+    `GET /me` first to see which you have. Keys sent in the body or query string are rejected.
+
+    **v1 keys are not v2 keys.** The per-location "location key" used by the legacy `/logistics/v1/*`
+    endpoints and the InstaWorld Shopify app is not accepted here. Create a v2 key in the portal.
+
+    ## Conventions
+    * Success: `{"data": ...}`; collections add `{"meta": {"next_cursor", "previous_cursor", "limit"}}`.
+    * Errors: always `{"error": {"code", "message", "details", "request_id"}}` — `code` is the contract,
+      `message` is a human hint and may change. Quote `request_id` when contacting support.
+    * Timestamps are ISO-8601 with an explicit offset (Pakistan time, `+05:00`). Money is a JSON number
+      with 2 decimals in PKR.
+    * Pagination is cursor-based. `limit` defaults to 50, maximum 200. `next_cursor: null` means the end.
+    * Every response carries `X-Request-Id`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`.
+    * Read endpoints are served from InstaWorld's database (no live courier calls); status freshness is
+      visible via `status_recorded_at` / `updated_at`.
+
+    ## Rate limits (per key, same for every account)
+    120 requests/minute · 30 requests/minute on list endpoints · 60 requests/minute on per-shipment reads
+    (`GET /shipments/{tracking_number}` and `/events`, counted together) · 20,000 requests/day. Exceeding a
+    limit returns `429 rate_limited` with a `Retry-After` header.
+
+    ## Incremental sync (recommended)
+    Poll `GET /shipments?updated_since=<last sync time>` every 10–15 minutes and page through results.
+    Ordering in this mode is ascending `updated_at` so you can resume exactly where you stopped.
+    Do **not** poll `GET /shipments/{tracking_number}` per shipment on a timer — one `updated_since` call
+    replaces hundreds of per-shipment calls and is what the per-shipment limit above is sized for.
+
+    ## Versioning
+    Changes within v2 are additive only (new fields, new optional parameters, new endpoints, new
+    error codes). Breaking changes ship as v3. See CHANGELOG.md.
+  contact:
+    name: InstaWorld Integrations
+    email: support@instaworld.pk
+servers:
+  - url: https://one-be.instaworld.pk/merchant-api/v2
+    description: Production
+security:
+  - bearerAuth: []
+tags:
+  - name: Account
+  - name: Reference
+  - name: Shipments
+  - name: Settlements
+
+paths:
+  /me:
+    get:
+      tags: [Account]
+      summary: Who am I
+      description: Brand, credential type/scopes/limits and the pickup locations visible to this key. Make this your first call.
+      operationId: getMe
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Me" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /locations:
+    get:
+      tags: [Reference]
+      summary: Pickup locations visible to this key
+      operationId: listLocations
+      description: >-
+        Each row carries the numeric `id` to use as `location_id`, plus `location_key` — the per-location v1 key
+        used by the legacy `/logistics/v1/*` endpoints and the InstaWorld Shopify app. It is not a v2 credential.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Location" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /cities:
+    get:
+      tags: [Reference]
+      summary: Serviceable destination cities
+      description: Use these exact names in `consignee.city`. Cached for one hour.
+      operationId: listCities
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string, example: LAHORE }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /couriers:
+    get:
+      tags: [Reference]
+      summary: Couriers available to your account
+      description: Optional `courier` values for shipment creation. Omit `courier` on create to let InstaWorld choose.
+      operationId: listCouriers
+      parameters:
+        - name: location_id
+          in: query
+          required: false
+          schema: { type: integer }
+          description: Must belong to your account; otherwise `422 location_not_owned`.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string, example: TCS }
+                        supports_cod: { type: boolean }
+                        supports_paid: { type: boolean }
+                        supports_open_parcel:
+                          type: boolean
+                          description: Whether this courier accepts Open Parcel (allow-to-open) shipments. A booking with open_parcel_feature=true and a courier that does not accept them is rejected with 422.
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+
+  /shipments:
+    get:
+      tags: [Shipments]
+      summary: List shipments
+      description: |
+        Compact shipment rows (no items or events). Brand-wide keys see every location; location-bound keys see
+        their location. Default order is newest first. With `updated_since` the order becomes ascending
+        `updated_at` (incremental sync).
+      operationId: listShipments
+      parameters:
+        - { name: updated_since, in: query, schema: { type: string, format: date-time }, description: "ISO-8601; return shipments updated at/after this time (incremental sync)." }
+        - { name: created_from, in: query, schema: { type: string, format: date } }
+        - { name: created_to, in: query, schema: { type: string, format: date } }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/PublicStatusCode" }, description: "Repeatable, e.g. `?status=DELIVERED&status=CANCELLED`." }
+        - { name: status_group, in: query, schema: { $ref: "#/components/schemas/StatusGroup" } }
+        - { name: ref_no, in: query, schema: { type: string }, description: "Your order reference (exact match)." }
+        - { name: location_id, in: query, schema: { type: integer } }
+        - { $ref: "#/components/parameters/limit" }
+        - { $ref: "#/components/parameters/cursor" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/ShipmentCompact" }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      tags: [Shipments]
+      summary: Create and book a shipment
+      description: |
+        Books the order with a courier and returns the full shipment with its tracking number.
+        **`201` is returned only when a tracking number was assigned.** If no courier accepts the shipment the
+        response is `502 booking_failed` and the order is **not** booked — safe to retry.
+
+        Send `Idempotency-Key` (e.g. your order number) so retries never create duplicates:
+        same key + same body replays the original response (`Idempotent-Replayed: true`);
+        same key + different body → `409 idempotency_conflict`; same key while the first request is still
+        running → `409` with `Retry-After`. Keys are kept for 24 hours. A `502 booking_failed` is not stored,
+        so the same key can be retried after a failure.
+      operationId: createShipment
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string, maxLength: 255 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateShipmentRequest" }
+      responses:
+        "201":
+          description: Booked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Shipment" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "502": { $ref: "#/components/responses/BookingFailed" }
+
+  /shipments/{tracking_number}:
+    get:
+      tags: [Shipments]
+      summary: Shipment detail
+      operationId: getShipment
+      parameters: [ { $ref: "#/components/parameters/tracking_number" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Shipment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /shipments/{tracking_number}/events:
+    get:
+      tags: [Shipments]
+      summary: Tracking history
+      description: Ordered by the time InstaWorld recorded each event (`recorded_at`). `occurred_at` is the courier's own timestamp and may be earlier than the previous event.
+      operationId: listShipmentEvents
+      parameters: [ { $ref: "#/components/parameters/tracking_number" } ]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/TrackingEvent" }
+                  meta:
+                    type: object
+                    properties:
+                      tracking_number: { type: string }
+                      current_status: { $ref: "#/components/schemas/StatusBlock" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /shipments/{tracking_number}/cancel:
+    post:
+      tags: [Shipments]
+      summary: Cancel a shipment
+      description: Allowed only while the parcel is still BOOKED (not yet picked up). From pickup onwards `409 shipment_not_cancellable` — request a return instead.
+      operationId: cancelShipment
+      parameters: [ { $ref: "#/components/parameters/tracking_number" } ]
+      responses:
+        "200":
+          description: Cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/Shipment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /shipments/{tracking_number}/awb:
+    get:
+      tags: [Shipments]
+      summary: AWB label (PDF)
+      operationId: getShipmentAwb
+      parameters: [ { $ref: "#/components/parameters/tracking_number" } ]
+      responses:
+        "200":
+          description: PDF document
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502":
+          description: AWB could not be rendered (`awb_unavailable`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /settlements:
+    get:
+      tags: [Settlements]
+      summary: List settlements (invoices)
+      description: Settlements are brand-level and visible to both key types. Requires the `settlements:read` scope.
+      operationId: listSettlements
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/SettlementStatus" } }
+        - { name: created_from, in: query, schema: { type: string, format: date } }
+        - { name: created_to, in: query, schema: { type: string, format: date } }
+        - { $ref: "#/components/parameters/limit" }
+        - { $ref: "#/components/parameters/cursor" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Settlement" }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /settlements/{invoice_number}/shipments:
+    get:
+      tags: [Settlements]
+      summary: Shipments on a settlement
+      description: The reconciliation feed — per-shipment COD and charges. Location-bound keys see only their location's shipments.
+      operationId: listSettlementShipments
+      parameters:
+        - { name: invoice_number, in: path, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/limit" }
+        - { $ref: "#/components/parameters/cursor" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/SettlementShipment" }
+                  meta:
+                    allOf:
+                      - { $ref: "#/components/schemas/PageMeta" }
+                      - type: object
+                        properties:
+                          invoice: { $ref: "#/components/schemas/Settlement" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: "`Authorization: Bearer iw_...`"
+
+  parameters:
+    tracking_number:
+      name: tracking_number
+      in: path
+      required: true
+      schema: { type: string }
+    limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+      description: Opaque; take it from `meta.next_cursor`.
+
+  responses:
+    BadRequest:
+      description: Malformed request (`malformed_request`)
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Unauthorized:
+      description: Missing/invalid/revoked key (`invalid_api_key`)
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Forbidden:
+      description: "`account_inactive` or `insufficient_scope`"
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    NotFound:
+      description: Not found on this account (`not_found`)
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Conflict:
+      description: "`shipment_not_cancellable` or `idempotency_conflict`"
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Unprocessable:
+      description: "`validation_error`, `city_not_serviceable`, `courier_unavailable`, `invalid_phone`, `location_not_owned`"
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    RateLimited:
+      description: Too many requests (`rate_limited`); honour `Retry-After`
+      headers:
+        Retry-After: { schema: { type: integer } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    BookingFailed:
+      description: No courier accepted the shipment — NOT booked (`booking_failed`). Safe to retry.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  schemas:
+    ErrorCode:
+      type: string
+      enum:
+        - invalid_api_key
+        - account_inactive
+        - insufficient_scope
+        - malformed_request
+        - validation_error
+        - not_found
+        - method_not_allowed
+        - city_not_serviceable
+        - courier_unavailable
+        - invalid_phone
+        - location_not_owned
+        - shipment_not_cancellable
+        - idempotency_conflict
+        - rate_limited
+        - booking_failed
+        - awb_unavailable
+        - internal_error
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, details, request_id]
+          properties:
+            code: { $ref: "#/components/schemas/ErrorCode" }
+            message: { type: string }
+            details:
+              type: array
+              items: { type: object, additionalProperties: true }
+            request_id: { type: string, nullable: true, example: req_8f2c1a9b3d4e5f607182 }
+      example:
+        error:
+          code: city_not_serviceable
+          message: "Insta does not provide service in CHINIOT."
+          details: [ { field: consignee.city, issue: not_serviceable } ]
+          request_id: req_8f2c1a9b3d4e5f607182
+
+    PublicStatusCode:
+      type: string
+      description: Frozen public status vocabulary. Additive only.
+      enum:
+        - BOOKING_IN_PROCESS
+        - BOOKED
+        - PICKED_UP
+        - IN_TRANSIT
+        - OUT_FOR_DELIVERY
+        - DELIVERY_ATTEMPT_FAILED
+        - ACTION_REQUIRED
+        - ON_HOLD
+        - DELIVERED
+        - RTO_INITIATED
+        - RTO_IN_TRANSIT
+        - RTO_RECEIVED_AT_HUB
+        - RTO_RETURNED_TO_SHIPPER
+        - CANCELLED
+        - CLAIM_IN_PROCESS
+        - CLAIM_APPROVED
+        - CLAIM_REJECTED
+        - UNKNOWN
+
+    StatusGroup:
+      type: string
+      enum: [pre_transit, in_transit, exception, return, claim, final, unknown]
+
+    StatusBlock:
+      type: object
+      properties:
+        code: { $ref: "#/components/schemas/PublicStatusCode" }
+        group: { $ref: "#/components/schemas/StatusGroup" }
+        label: { type: string, example: Out for delivery }
+
+    SettlementStatus:
+      type: string
+      enum: [PENDING, INVOICED, PAID, HELD, REJECTED]
+      description: >-
+        Only invoices approved by InstaWorld Finance are visible through the API — the same rule as the portal.
+        Draft or rejected invoices are absent from `GET /settlements` and return 404 on `/settlements/{n}/shipments`;
+        a shipment on such an invoice shows `settlement.status = PENDING` with no `invoice_number`. In practice
+        the list returns INVOICED, PAID or HELD; PENDING appears only on shipments; REJECTED is reserved.
+
+    Location:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        address: { type: string, nullable: true }
+        city: { type: string, nullable: true }
+        contact_name: { type: string, nullable: true }
+        contact_phone: { type: string, nullable: true }
+        is_active: { type: boolean }
+        location_key:
+          type: string
+          nullable: true
+          description: >-
+            The v1 "location key" for this pickup location — what the legacy `/logistics/v1/*` endpoints and the
+            InstaWorld Shopify app use. It is not accepted by v2: use `id` as `location_id` in v2 requests and your
+            v2 key in the Authorization header. Treat it as a secret — it authenticates on v1.
+
+    Me:
+      type: object
+      properties:
+        brand:
+          type: object
+          properties:
+            id: { type: integer }
+            name: { type: string }
+        credential:
+          type: object
+          properties:
+            id: { type: integer }
+            label: { type: string }
+            type: { type: string, enum: [brand, location] }
+            bound_location: { allOf: [ { $ref: "#/components/schemas/Location" } ], nullable: true }
+            scopes:
+              type: array
+              items: { type: string, enum: ["shipments:read", "shipments:write", "settlements:read"] }
+            rate_tier: { type: string }
+            rate_limits:
+              type: object
+              properties:
+                minute: { type: integer }
+                list_minute: { type: integer }
+                detail_minute: { type: integer, description: "GET /shipments/{tracking_number} and /events, counted together." }
+                day: { type: integer }
+        locations:
+          type: array
+          items: { $ref: "#/components/schemas/Location" }
+
+    Payment:
+      type: object
+      properties:
+        type: { type: string, enum: [cod, paid], description: "Same vocabulary as v1 financial_status." }
+        amount: { type: number, format: double, nullable: true, description: "COD to collect (cod) or declared order value (paid)." }
+        currency: { type: string, example: PKR }
+
+    Courier:
+      type: object
+      nullable: true
+      properties:
+        name: { type: string, example: TCS }
+        code: { type: string, nullable: true, example: "12" }
+
+    ConsigneeCompact:
+      type: object
+      properties:
+        name: { type: string, nullable: true }
+        phone: { type: string, nullable: true, example: "+923001234567" }
+        city: { type: string, nullable: true }
+
+    Consignee:
+      type: object
+      properties:
+        name: { type: string, nullable: true }
+        first_name: { type: string, nullable: true }
+        last_name: { type: string, nullable: true }
+        phone: { type: string, nullable: true }
+        email: { type: string, nullable: true }
+        address: { type: string, nullable: true }
+        city: { type: string, nullable: true }
+
+    Item:
+      type: object
+      properties:
+        title: { type: string, nullable: true }
+        sku: { type: string, nullable: true }
+        quantity: { type: number, nullable: true }
+        price: { type: number, nullable: true }
+        kg: { type: number, nullable: true }
+        product_detail: { type: string, nullable: true }
+
+    ShipmentCompact:
+      type: object
+      properties:
+        id: { type: integer }
+        tracking_number: { type: string, nullable: true }
+        ref_no: { type: string, nullable: true, description: Your order reference }
+        location_id: { type: integer }
+        status: { $ref: "#/components/schemas/StatusBlock" }
+        status_changed_at: { type: string, format: date-time, nullable: true, description: Courier-reported time of the current status }
+        status_recorded_at: { type: string, format: date-time, nullable: true, description: When InstaWorld recorded the current status }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        courier: { $ref: "#/components/schemas/Courier" }
+        payment: { $ref: "#/components/schemas/Payment" }
+        consignee: { $ref: "#/components/schemas/ConsigneeCompact" }
+
+    Shipment:
+      type: object
+      description: Full shipment object (detail, create and cancel responses).
+      properties:
+        id: { type: integer }
+        tracking_number: { type: string, nullable: true }
+        ref_no: { type: string, nullable: true }
+        location_id: { type: integer }
+        status: { $ref: "#/components/schemas/StatusBlock" }
+        status_changed_at: { type: string, format: date-time, nullable: true }
+        status_recorded_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        courier: { $ref: "#/components/schemas/Courier" }
+        payment: { $ref: "#/components/schemas/Payment" }
+        consignee: { $ref: "#/components/schemas/Consignee" }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Item" }
+        timestamps:
+          type: object
+          properties:
+            confirmed_at: { type: string, format: date-time, nullable: true }
+            picked_up_at: { type: string, format: date-time, nullable: true }
+            in_transit_at: { type: string, format: date-time, nullable: true }
+            out_for_delivery_at: { type: string, format: date-time, nullable: true }
+            delivered_at: { type: string, format: date-time, nullable: true }
+            failed_at: { type: string, format: date-time, nullable: true }
+            return_in_transit_at: { type: string, format: date-time, nullable: true }
+            returned_at: { type: string, format: date-time, nullable: true }
+            cancelled_at: { type: string, format: date-time, nullable: true }
+        return:
+          type: object
+          properties:
+            reason: { type: string, nullable: true }
+            first_attempt_at: { type: string, format: date-time, nullable: true }
+        replacement:
+          type: object
+          description: Set when a shipment was re-booked (replacement AWB / courier change).
+          properties:
+            replaces_tracking_number: { type: string, nullable: true }
+            replaced_by_tracking_number: { type: string, nullable: true }
+        settlement:
+          type: object
+          properties:
+            status: { $ref: "#/components/schemas/SettlementStatus" }
+            cod_settled: { type: boolean }
+            settled_at: { type: string, format: date-time, nullable: true }
+            invoice_number: { type: string, nullable: true }
+            charges: { type: number, nullable: true, description: InstaWorld charges for this shipment }
+        open_parcel_feature: { type: boolean }
+        remarks: { type: string, nullable: true }
+
+    TrackingEvent:
+      type: object
+      properties:
+        status: { $ref: "#/components/schemas/PublicStatusCode" }
+        status_label: { type: string }
+        courier_status_raw: { type: string, nullable: true, description: Courier's own wording — informational, not contractual }
+        occurred_at: { type: string, format: date-time, nullable: true, description: Courier-reported time (may be backdated) }
+        recorded_at: { type: string, format: date-time, nullable: true, description: When InstaWorld recorded it (monotonic) }
+
+    Settlement:
+      type: object
+      properties:
+        invoice_number: { type: string }
+        status: { $ref: "#/components/schemas/SettlementStatus" }
+        created_at: { type: string, format: date-time }
+        approved_at: { type: string, format: date-time, nullable: true }
+        paid_at: { type: string, format: date-time, nullable: true }
+        currency: { type: string, example: PKR }
+        cod_collected: { type: number, nullable: true }
+        total_charges: { type: number, nullable: true }
+        transaction_charges: { type: number, nullable: true }
+        miscellaneous_amount: { type: number, nullable: true }
+        adjustment:
+          type: object
+          properties:
+            amount: { type: number, nullable: true }
+            type: { type: string, nullable: true }
+        sales_tax_withheld: { type: number, nullable: true }
+        income_tax_withheld: { type: number, nullable: true }
+        total_deduction: { type: number, nullable: true }
+        net_payable: { type: number, nullable: true }
+        shipment_count: { type: integer, nullable: true }
+        documents:
+          type: object
+          properties:
+            pdf_url: { type: string, nullable: true }
+            excel_url: { type: string, nullable: true }
+
+    SettlementShipment:
+      type: object
+      properties:
+        tracking_number: { type: string }
+        ref_no: { type: string, nullable: true }
+        status: { $ref: "#/components/schemas/StatusBlock" }
+        delivered_at: { type: string, format: date-time, nullable: true }
+        cod_amount: { type: number, nullable: true }
+        charges: { type: number, nullable: true }
+        cod_settled: { type: boolean }
+        settled_at: { type: string, format: date-time, nullable: true }
+
+    PageMeta:
+      type: object
+      properties:
+        next_cursor: { type: string, nullable: true }
+        previous_cursor: { type: string, nullable: true }
+        limit: { type: integer }
+
+    CreateShipmentRequest:
+      type: object
+      required: [payment, consignee, items]
+      properties:
+        location_id:
+          type: integer
+          nullable: true
+          description: Required for brand-wide keys. Optional for location-bound keys (defaults to the bound location).
+        ref_no: { type: string, maxLength: 200, nullable: true, description: Your order number. Also a good Idempotency-Key. }
+        payment:
+          type: object
+          required: [type, amount]
+          properties:
+            type: { type: string, enum: [cod, paid], description: "Same vocabulary as v1 financial_status." }
+            amount: { type: number, minimum: 0, description: "COD amount to collect, or declared order value for paid." }
+        consignee:
+          type: object
+          required: [first_name, phone, address, city]
+          properties:
+            first_name: { type: string }
+            last_name: { type: string, nullable: true }
+            phone: { type: string, description: "Pakistani mobile number, e.g. 03001234567 or +923001234567" }
+            email: { type: string, format: email, nullable: true }
+            address: { type: string, maxLength: 200 }
+            city: { type: string, description: "A name from GET /cities" }
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [quantity, kg]
+            properties:
+              title: { type: string, nullable: true }
+              sku: { type: string, nullable: true }
+              quantity: { type: number, minimum: 0.001 }
+              price: { type: number, minimum: 0, nullable: true }
+              kg: { type: number, minimum: 0, description: Item weight in kilograms. }
+              product_detail:
+                type: string
+                nullable: true
+                description: >-
+                  Free-text product detail for the item. Printed on the airway bill where product details are
+                  enabled for the brand.
+        courier: { type: string, nullable: true, description: "A name from GET /couriers. Omit for automatic selection." }
+        open_parcel_feature:
+          type: boolean
+          default: false
+          description: >-
+            Allow the consignee to open the parcel before paying (open-parcel delivery). Some couriers do not
+            support it; if you also pin such a `courier`, the request fails with `422 validation_error` on
+            field `open_parcel_feature`. Omit `courier` to let selection skip those couriers.
+        remarks: { type: string, maxLength: 200, nullable: true }
+      example:
+        location_id: 812
+        ref_no: ORD-11045
+        payment: { type: cod, amount: 1500 }
+        consignee:
+          first_name: Ayesha
+          last_name: Khan
+          phone: "03311234567"
+          email: a@x.com
+          address: "House 12, Street 4, DHA Phase 5"
+          city: LAHORE
+        items:
+          - { title: "Kurta - Blue / M", sku: KB-M-01, quantity: 1, price: 1500, kg: 0.5, product_detail: "Lawn kurta, blue, size M" }
+        open_parcel_feature: false
+        remarks: Call before delivery

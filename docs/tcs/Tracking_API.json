@@ -1,0 +1,110 @@
+{
+ "swagger": "2.0",
+ "info": {
+  "x-ibm-name": "tracking-api",
+  "title": "Tracking API",
+  "version": "1.0.0",
+  "description": "This API allow customers to track TCS shipments, It's easy to track your shipment online with this API. Simply enter your consignment/shipment number (CN) to get same details provided on the website.\n\n<label>Prerequisites</label>\n\n1. Request parameter key names must be correct (case sensitive).\n2. Input parameter key values are not case sensitive.\n3. Subscription must be made to API product before integration.\n4. Consumers can use their Reference Numbers instead of CN.\n\n<label>Message Status</label>  \n\nReply message status can be determined from below object.\n\n<pre><code>{ \n  \"returnStatus\":    { \n     \"code\": \"0200\", \n     \"status\": \"SUCCESS\", \n     \"message\": \"The operation was successful.\", \n     \"requestTime\": \"20180724111142089\", \n     \"responseTime\": \"20180724111143100\"\n  }  \n}</code></pre>\n\n| Code | Description |\n| ------ | ------ |\n| 0200 | The operation was successful. |\n| 0400 | Bad Request / Custom validation message. |\n| 0404 | Data Not Found. |\n| 0408 | The server is taking too long to respond, please try later. |\n| 0500 | An internal error has occurred.|"
+ },
+ "paths": {
+  "/shipments": {
+   "get": {
+    "deprecated": true,
+    "responses": {
+     "200": {
+      "description": "",
+      "schema": {
+       "$ref": "#/definitions/TrackOutput"
+      }
+     }
+    },
+    "security": [
+     {
+      "clientIdHeader": []
+     }
+    ],
+    "description": "<br>This operation is deprecated, please use \"/shipments/detail\" operation instead.",
+    "summary": "To get shipment's detail",
+    "tags": [
+     "Track"
+    ]
+   }
+  },
+  "/shipments/detail": {
+   "get": {
+    "responses": {
+     "200": {
+      "description": "The operation was successful.",
+      "schema": {
+       "$ref": "#/definitions/TrackDetailOutput"
+      }
+     }
+    },
+    "produces": [
+     "application/json"
+    ],
+    "description": "<br>To track shipments by consignment number, for multiple CN(s) use comma between them, multiple CN(s) should be up to 10.",
+    "parameters": [
+     {
+      "name": "consignmentNo",
+      "in": "query",
+      "type": "string",
+      "format": "Max. 20",
+      "description": "This is your shipment tracking CN# or Reference No.",
+      "required": true
+     }
+    ],
+    "summary": "Track Shipment by CN",
+    "tags": [
+     "Track Shipment"
+    ]
+   }
+  }
+ },
+ "basePath": "/production/track/v1",
+ "definitions": {
+  "returnStatus": {
+   "type": "object",
+   "properties": {
+    "code": {
+     "type": "string",
+     "example": "0200"
+    },
+    "status": {
+     "type": "string",
+     "example": "SUCCESS"
+    },
+    "message": {
+     "type": "string",
+     "example": "The operation was successful."
+    },
+    "requestTime": {
+     "type": "string",
+     "example": "2100000000"
+    },
+    "responseTime": {
+     "type": "string",
+     "example": "2100000000"
+    }
+   }
+  }
+ },
+ "schemes": [
+  "https"
+ ],
+ "host": "api.tcscourier.com",
+ "securityDefinitions": {
+  "clientIdHeader": {
+   "type": "apiKey",
+   "description": "This is your registered application Client ID check the Apps credentials for the detail, as you started API integration provide this apiKey in header.",
+   "in": "header",
+   "name": "X-IBM-Client-Id"
+  }
+ },
+ "security": [
+  {
+   "clientIdHeader": []
+  }
+ ],
+ "mtime": "2025-02-04T19:53:07.000Z"
+}

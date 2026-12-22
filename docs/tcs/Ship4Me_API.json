@@ -1,0 +1,972 @@
+{
+ "swagger": "2.0",
+ "info": {
+  "title": "Ship4Me API",
+  "version": "1.0.0",
+  "description": "This API is used to integrate with Ship4Me system to book orders for corporate customers, you may require to open a ship4Me account at TCS.\n  \n<label>Prerequisites</label>\n\n1. Request parameter key names must be correct (case sensitive).\n2. Input parameter key values are not case sensitive.\n3. Subscription must be made to API product before integration.\n\n<label>Message Status</label>  \n\nReply message status can be determined from below object.\n\n<pre><code>{ \n\"returnStatus\":    { \n     \"code\": \"0200\", \n     \"status\": \"SUCCESS\", \n     \"message\": \"The operation was successful.\", \n     \"requestTime\": \"20180724111142089\", \n     \"responseTime\": \"20180724111143100\"\n  }  \n} </code></pre>\n\n| Code | Description |\n| ------ | ------ |\n| 0200 | The operation was successful. |\n| 0400 | Bad Request / Custom validation message. |\n| 0404 | Data Not Found. |\n| 0408 | The server is taking too long to respond, please try later. |\n| 0500 | An internal error has occurred. |",
+  "x-ibm-name": "shipforme-api",
+  "contact": {
+   "name": "",
+   "url": ""
+  },
+  "license": {
+   "url": "",
+   "name": ""
+  },
+  "termsOfService": ""
+ },
+ "paths": {
+  "/book-order": {
+   "post": {
+    "responses": {
+     "200": {
+      "description": "The operation was successful.",
+      "schema": {
+       "$ref": "#/definitions/ShipmentsOutput"
+      }
+     },
+     "401": {
+      "description": "Unauthorized"
+     },
+     "404": {
+      "description": "Not Found"
+     },
+     "405": {
+      "description": "Method Not Allowed"
+     },
+     "406": {
+      "description": "Not Acceptable"
+     },
+     "429": {
+      "description": "Too Many Requests"
+     },
+     "500": {
+      "description": "Internal Server Error"
+     },
+     "503": {
+      "description": "Service Unavailable"
+     }
+    },
+    "consumes": [
+     "application/json"
+    ],
+    "produces": [
+     "application/json"
+    ],
+    "description": "<br>To request for a booking of a ship4me shipment.",
+    "parameters": [
+     {
+      "name": "body",
+      "in": "body",
+      "schema": {
+       "$ref": "#/definitions/ShipmentRequest"
+      },
+      "description": "The request body for the operation",
+      "required": true
+     },
+     {
+      "name": "client",
+      "in": "header",
+      "type": "string",
+      "required": true,
+      "description": "The client e.g. (TCS, TPL)."
+     },
+     {
+      "name": "userid",
+      "in": "header",
+      "type": "string",
+      "required": true,
+      "description": "User ID of Client (This is sent in email as your Account have open in TCS)."
+     },
+     {
+      "name": "api_key",
+      "in": "header",
+      "type": "string",
+      "required": true,
+      "description": "Password of Client User ID (This is sent in email as your Account have open in TCS)."
+     }
+    ],
+    "summary": "To place an order",
+    "tags": [
+     "Order"
+    ]
+   }
+  },
+  "/cancel-order/{CN}": {
+   "put": {
+    "responses": {
+     "200": {
+      "description": "The operation was successful.",
+      "schema": {
+       "$ref": "#/definitions/CancelShipmentsOutput"
+      }
+     },
+     "401": {
+      "description": "Unauthorized"
+     },
+     "404": {
+      "description": "Not Found"
+     },
+     "405": {
+      "description": "Method Not Allowed"
+     },
+     "406": {
+      "description": "Not Acceptable"
+     },
+     "429": {
+      "description": "Too Many Requests"
+     },
+     "500": {
+      "description": "Internal Server Error"
+     },
+     "503": {
+      "description": "Service Unavailable"
+     }
+    },
+    "consumes": [
+     "application/json"
+    ],
+    "produces": [
+     "application/json"
+    ],
+    "description": "<br>To request the ship4me order that you want to cancel.",
+    "parameters": [
+     {
+      "name": "client",
+      "in": "header",
+      "type": "string",
+      "required": true,
+      "description": "The client e.g. (TCS, TPL)."
+     },
+     {
+      "required": true,
+      "name": "CN",
+      "in": "path",
+      "type": "string",
+      "description": "This is your tracking Consignment No."
+     },
+     {
+      "name": "body",
+      "in": "body",
+      "schema": {
+       "$ref": "#/definitions/CancelShipmentRequest"
+      },
+      "description": "The request body for the operation",
+      "required": true
+     }
+    ],
+    "tags": [
+     "Order"
+    ],
+    "summary": "To cancel an order"
+   }
+  },
+  "/stations": {
+   "get": {
+    "responses": {
+     "200": {
+      "description": "The operation was successful.",
+      "schema": {
+       "$ref": "#/definitions/DestinationsOutput"
+      }
+     },
+     "401": {
+      "description": "Unauthorized"
+     },
+     "404": {
+      "description": "Not Found"
+     },
+     "405": {
+      "description": "Method Not Allowed"
+     },
+     "406": {
+      "description": "Not Acceptable"
+     },
+     "429": {
+      "description": "Too Many Requests"
+     },
+     "500": {
+      "description": "Internal Server Error"
+     },
+     "503": {
+      "description": "Service Unavailable"
+     }
+    },
+    "parameters": [
+     {
+      "name": "client",
+      "type": "string",
+      "required": true,
+      "in": "header",
+      "description": "The client e.g. (TCS, TPL)."
+     }
+    ],
+    "description": "<br>To retrieve the list of destinations / station codes.",
+    "tags": [
+     "Station List"
+    ],
+    "summary": "To get TCS station list"
+   }
+  },
+  "/intl-country-city": {
+   "post": {
+    "responses": {
+     "200": {
+      "description": "The Operation was Successful",
+      "schema": {
+       "$ref": "#/definitions/successResponse"
+      }
+     },
+     "401": {
+      "description": "Unauthorized"
+     },
+     "404": {
+      "description": "Not Found"
+     },
+     "405": {
+      "description": "Method Not Allowed"
+     },
+     "406": {
+      "description": "Not Acceptable"
+     },
+     "500": {
+      "description": "Internal Server Error"
+     },
+     "503": {
+      "description": "Service Unavailable"
+     }
+    },
+    "tags": [
+     "International"
+    ],
+    "description": "{   \"eAI_MESSAGE\": {     \"eAI_HEADER\": {       \"serviceName\": \"GET.INTL.COUNTRY.CITY\",       \"client\": \"TCS\",       \"clientChannel\": \"WEB\",       \"expressCenterId\": \"\",       \"fspId\": \"\",       \"serviceId\": \"string\",       \"referenceNum\": \"\",       \"station\": \"\",       \"securityInfo\": {         \"authentication\": {           \"userId\": \"\",           \"password\": \"\"         },         \"authorization\": {           \"userId\": \"\"         }       }     },     \"eAI_BODY\": {       \"eAI_REQUEST\": {         \"P_COUNTRY_NAME\": \"string\"       }     }   } }",
+    "summary": "Get City",
+    "parameters": [
+     {
+      "name": "body",
+      "required": false,
+      "in": "body",
+      "schema": {
+       "$ref": "#/definitions/ship4meGetCity"
+      }
+     },
+     {
+      "name": "client",
+      "type": "string",
+      "required": false,
+      "in": "header",
+      "description": "The client e.g. (TCS, TPL)."
+     }
+    ]
+   }
+  },
+  "/intl-country": {
+   "post": {
+    "responses": {
+     "200": {
+      "description": "The Operation Was Successful",
+      "schema": {
+       "$ref": "#/definitions/SuccessResponseCountry"
+      }
+     },
+     "401": {
+      "description": "Unauthorized"
+     },
+     "404": {
+      "description": "Not Found"
+     },
+     "405": {
+      "description": "Method Not Allowed"
+     },
+     "406": {
+      "description": "Not Acceptable"
+     },
+     "500": {
+      "description": "Internal Server Error"
+     },
+     "503": {
+      "description": "Service Unavailable"
+     }
+    },
+    "tags": [
+     "International"
+    ],
+    "summary": "Get All countries",
+    "description": "{   \"eAI_MESSAGE\": {     \"eAI_HEADER\": {       \"serviceName\": \"GET.INTL.COUNTRY\",       \"client\": \"TCS\",       \"clientChannel\": \"WEB\",       \"expressCenterId\": \"\",       \"fspId\": \"\",       \"serviceId\": \"string\",       \"referenceNum\": \"\",       \"station\": \"\",       \"securityInfo\": {         \"authentication\": {           \"userId\": \"\",           \"password\": \"\"         },         \"authorization\": {           \"userId\": \"\"         }       }     },     \"eAI_BODY\": {       \"eAI_REQUEST\": {}     }   } }",
+    "parameters": [
+     {
+      "name": "body",
+      "required": false,
+      "in": "body",
+      "schema": {
+       "type": "object"
+      }
+     },
+     {
+      "name": "client",
+      "type": "string",
+      "required": true,
+      "in": "header",
+      "description": "The client e.g. (TCS, TPL)."
+     }
+    ]
+   }
+  },
+  "/create-asset": {
+   "post": {
+    "responses": {
+     "200": {
+      "description": "The Operation Was Successful",
+      "schema": {
+       "$ref": "#/definitions/CreateAssetResponse"
+      }
+     },
+     "401": {
+      "description": "Unauthorized"
+     },
+     "404": {
+      "description": "Not Found"
+     },
+     "405": {
+      "description": "Method Not Allowed"
+     },
+     "406": {
+      "description": "Not Acceptable"
+     },
+     "500": {
+      "description": "Internal Server Error"
+     },
+     "503": {
+      "description": "Service Unavailable"
+     }
+    },
+    "tags": [
+     "Domestic"
+    ],
+    "summary": "To create Asset",
+    "parameters": [
+     {
+      "name": "Body",
+      "required": true,
+      "in": "body",
+      "schema": {
+       "$ref": "#/definitions/CreateAsset"
+      }
+     },
+     {
+      "name": "client",
+      "type": "string",
+      "required": true,
+      "in": "header",
+      "description": "The client e.g. (TCS, TPL)."
+     }
+    ],
+    "consumes": [
+     "application/json"
+    ],
+    "produces": [
+     "application/json"
+    ],
+    "description": "{   \"eAI_MESSAGE\": {     \"eAI_HEADER\": {       \"serviceName\": \"SHIP4ME.INSERT.DATA\",       \"client\": \"TCS\",       \"clientChannel\": \"WEB\",       \"expressCenterId\": \"\",       \"fspId\": \"\",       \"serviceId\": \"string\",       \"referenceNum\": \"\",       \"station\": \"\",       \"securityInfo\": {         \"authentication\": {           \"userId\": \"\",           \"password\": \"\"         },         \"authorization\": {           \"userId\": \"\"         }       }     },     \"eAI_BODY\": {       \"eAI_REQUEST\": {         \"P_USER\": \"string\",         \"P_APIKEY\": \"string\",         \"P_CNSGEE_NAM\": \"string\",         \"P_CNSGEE_ADDR1\": \"string\",         \"P_CNSGEE_ADDR2\": \"string\",         \"P_CNSGEE_ADDR3\": \"string\",         \"P_CNSGEE_EMAIL\": \"string\",         \"P_INSUR_VAL\": 0,         \"P_ORGN\": \"string\",         \"P_CUST_REF\": \"string\",         \"P_CNSGEE_LANDLINE\": \"string\",         \"P_CNSGEE_CELL\": \"string\",         \"P_COD_AMT\": 0,         \"P_CUS\": \"string\",         \"P_DSTN\": \"string\",         \"P_WGHT\": 0,         \"P_SERVICE\": \"string\",         \"P_VNDR_NAM\": \"string\",         \"P_VNDR_ID\": \"string\",         \"P_VNDR_ADDR1\": \"string\",         \"P_VNDR_ADDR2\": \"string\",         \"P_VNDR_ADDR3\": \"string\",         \"P_VNDR_ADDR4\": \"string\",         \"P_VNDR_PHN\": \"string\",         \"P_PRE_WTT\": 0,         \"P_NO_PCS\": 0,         \"p_cn\": \"string\",         \"P_PARA\": 0,         \"P_HANDLG\": \"string\",         \"P_SHIPPING_TYPE\": \"string\",         \"P_DS_FLAG\": \"string\",         \"P_CARRIER_SLUG\": \"string\",         \"P_ProductDetails\": \"string\"       }     }   } }"
+   }
+  },
+  "/intl-create-ship": {
+   "post": {
+    "responses": {
+     "200": {
+      "description": "The Operation Was Successful",
+      "schema": {
+       "$ref": "#/definitions/createShipResponse"
+      }
+     },
+     "401": {
+      "description": "Unauthorized"
+     },
+     "404": {
+      "description": "Not Found"
+     },
+     "405": {
+      "description": "Method Not Allowed"
+     },
+     "406": {
+      "description": "Not Acceptable"
+     },
+     "500": {
+      "description": "Internal Server Error"
+     },
+     "503": {
+      "description": "Service Unavailable"
+     }
+    },
+    "tags": [
+     "International"
+    ],
+    "summary": "To create International Shipment",
+    "parameters": [
+     {
+      "name": "body",
+      "required": false,
+      "in": "body",
+      "schema": {
+       "$ref": "#/definitions/ShipIntl"
+      }
+     },
+     {
+      "name": "client",
+      "type": "string",
+      "required": true,
+      "in": "header",
+      "description": "The client e.g. (TCS, TPL)."
+     }
+    ],
+    "description": "{      \"eAI_MESSAGE\": {          \"eAI_HEADER\": {              \"serviceName\": \"CHK.INTL.API\",              \"client\": \"TCS\",              \"clientChannel\": \"WEB\",              \"expressCenterId\": \"\",              \"fspId\": \"\",              \"serviceId\": \"string\",              \"referenceNum\": \"\",              \"station\": \"\",              \"securityInfo\": {                  \"authentication\": {                      \"userId\": \"\",                      \"password\": \"\"                  },                  \"authorization\": {                      \"userId\": \"\"                  }              }          },          \"eAI_BODY\": {              \"eAI_REQUEST\": {                  \"Master\": {                      \"USER_ID\": \"\",                      \"PASSWORD\": \"\",                      \"TCS_ACCOUNT\": \"\",                      \"CUSTOMER_NAME\": \"\",                      \"CUSTOMER_ADDR1\": \"\",                      \"CUSTOMER_ADDR2\": \"\",                      \"CUSTOMER_ADDR3\": \"\",                      \"CONSINGEE_FIRST_NAME\": \"\",                      \"CONSINGEE_MIDDLE_NAME\": \"\",                      \"CONSINGEE_LAST_NAME\": \"\",                      \"CONSINGEE_ADDR1\": \"\",                      \"CONSINGEE_ADDR2\": \"N/A\",                      \"CONSINGEE_ADDR3\": \"N/A\",                      \"CONSINGEE_LANDLINE\": \"\",                      \"CONSINGEE_CELL\": \"\",                      \"CONSINGEE_COUNTRY\": \"\",                      \"CONSINGEE_CITY\": \"\",                      \"CONSINGEE_ZIP_CODE\": \"\",                      \"CONSINGEE_EMAIL\": \"\",                      \"CONSINGEE_COMPANY_NAME\": \"TCS\",                      \"COD_AMOUNT\": \"\",                      \"PEICES\": 123,                      \"WEIGHT\": 456,                      \"SERVICE_TYPE\": \"\",                      \"PARAMETER_TYPE\": \"\",                      \"Detail\": [                          {                              \"GOODS_DESCRIPTION\": \"\",                              \"QUANTITY\": 10,                              \"UNIT_VALUE\": 500,                              \"WEIGHT\": 5                          },                          {                              \"GOODS_DESCRIPTION\": \"\",                              \"QUANTITY\": 100,                              \"UNIT_VALUE\": 5000,                              \"WEIGHT\": 10                          }                      ]                  }              }          }      }  }"
+   }
+  }
+ },
+ "basePath": "/production/v1/ship4me",
+ "definitions": {
+  "returnStatus": {
+   "type": "object",
+   "properties": {
+    "code": {
+     "type": "string",
+     "example": "0200"
+    },
+    "status": {
+     "type": "string",
+     "example": "SUCCESS"
+    },
+    "message": {
+     "type": "string",
+     "example": "The operation was successful."
+    },
+    "requestTime": {
+     "type": "string",
+     "example": "2100000000"
+    },
+    "responseTime": {
+     "type": "string",
+     "example": "2100000000"
+    }
+   }
+  },
+  "ShipmentReply": {
+   "type": "object",
+   "properties": {
+    "CN": {
+     "type": "string",
+     "example": "100001"
+    }
+   },
+   "required": [
+    "CN"
+   ]
+  },
+  "DestinationsReply": {
+   "type": "object",
+   "properties": {
+    "Destinations": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "CancelShipmentRequest": {
+   "type": "object",
+   "properties": {
+    "TCSAccountNo": {
+     "type": "string",
+     "example": "A1019"
+    },
+    "UserID": {
+     "type": "string",
+     "example": "demo"
+    }
+   },
+   "required": [
+    "TCSAccountNo",
+    "UserID"
+   ]
+  },
+  "CancelShipmentReply": {
+   "type": "string"
+  },
+  "ShipmentsOutput": {
+   "properties": {
+    "returnStatus": {
+     "$ref": "#/definitions/returnStatus"
+    },
+    "ShipmentReply": {
+     "$ref": "#/definitions/ShipmentReply"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "returnStatus",
+    "ShipmentReply"
+   ]
+  },
+  "ShipmentRequest": {
+   "type": "object",
+   "properties": {
+    "ConsigneeName": {
+     "type": "string",
+     "example": "Saghir Ahmed"
+    },
+    "ConsigneeAddr1": {
+     "type": "string",
+     "example": "TCS"
+    },
+    "ConsigneeAddr2": {
+     "type": "string",
+     "example": "TCS"
+    },
+    "ReferenceNo": {
+     "type": "string",
+     "example": "1001"
+    },
+    "ReferenceNo2": {
+     "type": "string",
+     "example": "1002"
+    },
+    "ConsigneeContact": {
+     "type": "string",
+     "example": "021"
+    },
+    "TCSAccountNo": {
+     "type": "string",
+     "example": "A1019"
+    },
+    "Destination": {
+     "type": "string",
+     "example": "Karachi"
+    },
+    "Weight": {
+     "type": "string",
+     "example": "1"
+    },
+    "Pieces": {
+     "type": "string",
+     "example": "1"
+    },
+    "CODAmount": {
+     "type": "string",
+     "example": "0.00"
+    },
+    "ServiceType": {
+     "type": "string",
+     "example": "O"
+    }
+   },
+   "required": [
+    "ConsigneeName",
+    "ConsigneeAddr1",
+    "TCSAccountNo",
+    "Destination",
+    "Weight",
+    "Pieces",
+    "ServiceType",
+    "CODAmount",
+    "ConsigneeContact",
+    "ReferenceNo2",
+    "ReferenceNo",
+    "ConsigneeAddr2"
+   ]
+  },
+  "CancelShipmentsOutput": {
+   "properties": {
+    "returnStatus": {
+     "$ref": "#/definitions/returnStatus"
+    },
+    "CancelShipmentReply": {
+     "$ref": "#/definitions/CancelShipmentReply"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "returnStatus",
+    "CancelShipmentReply"
+   ]
+  },
+  "DestinationsOutput": {
+   "properties": {
+    "returnStatus": {
+     "$ref": "#/definitions/returnStatus"
+    },
+    "DestinationsReply": {
+     "$ref": "#/definitions/DestinationsReply"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "DestinationsReply",
+    "returnStatus"
+   ]
+  },
+  "ShipIntl": {
+   "properties": {
+    "USER_ID": {
+     "type": "string"
+    },
+    "PASSWORD": {
+     "type": "string"
+    },
+    "TCS_ACCOUNT#": {
+     "type": "string"
+    },
+    "CUSTOMER_NAME": {
+     "type": "string"
+    },
+    "CUSTOMER_ADDR1": {
+     "type": "string"
+    },
+    "CUSTOMER_ADDR2": {
+     "type": "string"
+    },
+    "CUSTOMER_ADDR3": {
+     "type": "string"
+    },
+    "CONSINGEE_FIRST_NAME": {
+     "type": "string"
+    },
+    "CONSINGEE_MIDDLE_NAME": {
+     "type": "string"
+    },
+    "CONSINGEE_LAST_NAME": {
+     "type": "string"
+    },
+    "CONSINGEE_ADDR1": {
+     "type": "string"
+    },
+    "CONSINGEE_ADDR2": {
+     "type": "string"
+    },
+    "CONSINGEE_ADDR3": {
+     "type": "string"
+    },
+    "CONSINGEE_LANDLINE": {
+     "type": "string"
+    },
+    "CONSINGEE_CELL": {
+     "type": "string"
+    },
+    "CONSINGEE_COUNTRY": {
+     "type": "string"
+    },
+    "CONSINGEE_CITY": {
+     "type": "string"
+    },
+    "CONSINGEE_ZIP_CODE": {
+     "type": "string"
+    },
+    "CONSINGEE_EMAIL": {
+     "type": "string"
+    },
+    "CONSINGEE_COMPANY_NAME": {
+     "type": "string"
+    },
+    "COD_AMOUNT": {
+     "type": "string"
+    },
+    "PEICES": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "WEIGHT": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "SERVICE_TYPE": {
+     "type": "string"
+    },
+    "PARAMETER_TYPE": {
+     "type": "string"
+    },
+    "GOODS_DESCRIPTION": {
+     "type": "string"
+    },
+    "QUANTITY": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "UNIT_VALUE": {
+     "type": "integer",
+     "format": "int32"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "USER_ID",
+    "PASSWORD",
+    "TCS_ACCOUNT#",
+    "CUSTOMER_NAME",
+    "CUSTOMER_ADDR1",
+    "UNIT_VALUE",
+    "QUANTITY",
+    "GOODS_DESCRIPTION",
+    "PARAMETER_TYPE",
+    "SERVICE_TYPE",
+    "WEIGHT",
+    "PEICES",
+    "COD_AMOUNT",
+    "CONSINGEE_COMPANY_NAME",
+    "CONSINGEE_EMAIL",
+    "CONSINGEE_ZIP_CODE",
+    "CONSINGEE_CITY",
+    "CONSINGEE_COUNTRY",
+    "CONSINGEE_CELL",
+    "CONSINGEE_LANDLINE",
+    "CONSINGEE_ADDR3",
+    "CONSINGEE_ADDR2",
+    "CONSINGEE_ADDR1",
+    "CONSINGEE_LAST_NAME",
+    "CONSINGEE_MIDDLE_NAME",
+    "CONSINGEE_FIRST_NAME",
+    "CUSTOMER_ADDR3",
+    "CUSTOMER_ADDR2"
+   ]
+  },
+  "successResponse": {
+   "properties": {
+    "returnStatus": {
+     "example": "",
+     "$ref": "#/definitions/returnStatus"
+    }
+   },
+   "additionalProperties": false
+  },
+  "SuccessResponseCountry": {
+   "properties": {
+    "returnStatus": {
+     "$ref": "#/definitions/returnStatus"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "returnStatus"
+   ]
+  },
+  "ship4meGetCity": {
+   "properties": {
+    "P_COUNTRY_NAME": {
+     "type": "string",
+     "description": "Enter Country to get city"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "P_COUNTRY_NAME"
+   ]
+  },
+  "CreateAsset": {
+   "properties": {
+    "P_USER": {
+     "type": "string"
+    },
+    "P_APIKEY": {
+     "type": "string"
+    },
+    "P_CNSGEE_NAM": {
+     "type": "string"
+    },
+    "P_CNSGEE_ADDR1": {
+     "type": "string"
+    },
+    "P_CNSGEE_ADDR2": {
+     "type": "string"
+    },
+    "P_CNSGEE_ADDR3": {
+     "type": "string"
+    },
+    "P_CNSGEE_EMAIL": {
+     "type": "string"
+    },
+    "P_INSUR_VAL": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "P_ORGN": {
+     "type": "string"
+    },
+    "P_CUST_REF": {
+     "type": "string"
+    },
+    "P_CNSGEE_LANDLINE": {
+     "type": "string"
+    },
+    "P_CNSGEE_CELL": {
+     "type": "string"
+    },
+    "P_COD_AMT": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "P_CUS": {
+     "type": "string"
+    },
+    "P_DSTN": {
+     "type": "string"
+    },
+    "P_WGHT": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "P_SERVICE": {
+     "type": "string"
+    },
+    "P_VNDR_NAM": {
+     "type": "string"
+    },
+    "P_VNDR_ID": {
+     "type": "string"
+    },
+    "P_VNDR_ADDR1": {
+     "type": "string"
+    },
+    "P_VNDR_ADDR2": {
+     "type": "string"
+    },
+    "P_VNDR_ADDR3": {
+     "type": "string"
+    },
+    "P_VNDR_ADDR4": {
+     "type": "string"
+    },
+    "P_VNDR_PHN": {
+     "type": "string"
+    },
+    "P_PRE_WTT": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "P_NO_PCS": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "p_cn": {
+     "type": "string"
+    },
+    "P_PARA": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "P_HANDLG": {
+     "type": "string"
+    },
+    "P_SHIPPING_TYPE": {
+     "type": "string"
+    },
+    "P_DS_FLAG": {
+     "type": "string"
+    },
+    "P_CARRIER_SLUG": {
+     "type": "string"
+    },
+    "P_ProductDetails": {
+     "type": "string"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "P_USER",
+    "P_CNSGEE_NAM",
+    "P_APIKEY",
+    "P_CNSGEE_ADDR1",
+    "P_CNSGEE_ADDR2",
+    "P_CNSGEE_ADDR3",
+    "P_CNSGEE_EMAIL",
+    "P_INSUR_VAL",
+    "P_ORGN",
+    "P_CUST_REF",
+    "P_CNSGEE_LANDLINE",
+    "P_CNSGEE_CELL",
+    "P_COD_AMT",
+    "P_CUS",
+    "P_DSTN",
+    "P_WGHT",
+    "P_SERVICE",
+    "P_VNDR_NAM",
+    "P_VNDR_ID",
+    "P_VNDR_ADDR1",
+    "P_VNDR_ADDR2",
+    "P_VNDR_ADDR3",
+    "P_VNDR_ADDR4",
+    "P_VNDR_PHN",
+    "P_PRE_WTT",
+    "P_NO_PCS",
+    "p_cn",
+    "P_PARA",
+    "P_HANDLG",
+    "P_SHIPPING_TYPE",
+    "P_DS_FLAG",
+    "P_CARRIER_SLUG",
+    "P_ProductDetails"
+   ]
+  },
+  "CreateAssetResponse": {
+   "properties": {
+    "returnStatus": {
+     "$ref": "#/definitions/returnStatus"
+    },
+    "p_data": {
+     "type": "object"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "returnStatus",
+    "p_data"
+   ]
+  },
+  "createShipResponse": {
+   "properties": {
+    "returnStatus": {
+     "$ref": "#/definitions/returnStatus"
+    },
+    "performaBuffer": {
+     "type": "string"
+    },
+    "labelBuffer": {
+     "type": "string"
+    },
+    "cn": {
+     "type": "integer",
+     "format": "int32"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "returnStatus",
+    "performaBuffer",
+    "labelBuffer",
+    "cn"
+   ]
+  }
+ },
+ "schemes": [
+  "https"
+ ],
+ "host": "api.tcscourier.com",
+ "consumes": [
+  "application/json"
+ ],
+ "produces": [
+  "application/json"
+ ],
+ "securityDefinitions": {
+  "clientIdHeader": {
+   "type": "apiKey",
+   "description": "This is your registered application Client ID check the Apps credentials for the detail, as you started API integration provide this apiKey in header.",
+   "in": "header",
+   "name": "X-IBM-Client-Id"
+  }
+ },
+ "security": [
+  {
+   "clientIdHeader": []
+  }
+ ],
+ "mtime": "2023-04-10T08:09:07.000Z"
+}

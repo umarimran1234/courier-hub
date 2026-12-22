@@ -4,7 +4,8 @@ export class CourierError extends Error {
   constructor(
     public readonly courier: Courier | string,
     message: string,
-    public readonly opts: { retriable?: boolean; httpStatus?: number; raw?: unknown } = {},
+    /** notSent: the request never left this server. */
+    public readonly opts: { retriable?: boolean; httpStatus?: number; raw?: unknown; notSent?: boolean } = {},
   ) {
     super(`[${courier}] ${message}`);
     this.name = 'CourierError';

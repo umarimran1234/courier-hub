@@ -13,10 +13,11 @@ import { ShiprocketAdapter } from './adapters/shiprocket.adapter';
 import { TranzoAdapter } from './adapters/tranzo.adapter';
 import { InstaworldAdapter } from './adapters/instaworld.adapter';
 import { TraxAdapter } from './adapters/trax.adapter';
+import { MnpAdapter } from './adapters/mnp.adapter';
 import { CourierRegistry } from './courier.registry';
 
 @Module({
-  providers: [PostexAdapter, LeopardsAdapter, TcsAdapter, FedexAdapter, DhlAdapter, AramexAdapter, EcourierAdapter, RedxAdapter, PathaoAdapter, BostaAdapter, ShiprocketAdapter, TranzoAdapter, InstaworldAdapter, TraxAdapter, CourierRegistry],
+  providers: [PostexAdapter, LeopardsAdapter, TcsAdapter, MnpAdapter, FedexAdapter, DhlAdapter, AramexAdapter, EcourierAdapter, RedxAdapter, PathaoAdapter, BostaAdapter, ShiprocketAdapter, TranzoAdapter, InstaworldAdapter, TraxAdapter, CourierRegistry],
   exports: [CourierRegistry],
 })
 export class CouriersModule {}
