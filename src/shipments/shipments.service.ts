@@ -234,6 +234,8 @@ export class ShipmentsService {
   async cancel(tenant: Tenant, id: string, pickupAddressCode?: string) {
     const s = await this.prisma.shipment.findFirst({ where: { id, tenantId: tenant.id } });
     if (!s) throw new NotFoundException('Shipment not found');
+    // Asking again after it was cancelled (the first answer was lost, or a second tab) is not a failure: it is cancelled.
+    if (s.status === ShipmentStatus.CANCELLED) return { ok: true, message: 'Already cancelled', shipment: this.serialize(s) };
     if (s.isTerminal) throw new BadRequestException(`Shipment is already ${s.status} and cannot be cancelled`);
     const account = await this.accounts.forShipment(tenant.id, s.accountId, s.courier);
     const r = await this.registry.get(s.courier).cancel(this.accounts.toContext(account), s.trackingNumber, {

@@ -170,3 +170,25 @@ describe('saving a tracking result', () => {
     expect(a.update.mock.calls[0][0].data).toMatchObject({ paymentState: PaymentState.PENDING, paymentCheckedAt: expect.any(Date) });
   });
 });
+
+describe('cancelling a shipment twice', () => {
+  const row = { id: 's1', tenantId: 't', courier: Courier.MNP, trackingNumber: 'CN1', accountId: 'a1', status: ShipmentStatus.CANCELLED, rawStatus: 'Cancelled', isTerminal: true, codAmount: 0, events: [] };
+  const service = (shipment: any) => {
+    const prisma: any = { shipment: { findFirst: jest.fn(async () => shipment), update: jest.fn() } };
+    const adapter = { cancel: jest.fn() };
+    const svc = new ShipmentsService(prisma, { get: () => adapter } as any, {} as any, { enqueue: jest.fn() } as any);
+    return { svc, adapter, prisma };
+  };
+
+  it('answers ok without asking the courier again', async () => {
+    const { svc, adapter, prisma } = service(row);
+    await expect(svc.cancel({ id: 't' } as any, 's1')).resolves.toMatchObject({ ok: true, message: 'Already cancelled' });
+    expect(adapter.cancel).not.toHaveBeenCalled();
+    expect(prisma.shipment.update).not.toHaveBeenCalled();
+  });
+
+  it('still refuses a parcel that was delivered', async () => {
+    const { svc } = service({ ...row, status: ShipmentStatus.DELIVERED });
+    await expect(svc.cancel({ id: 't' } as any, 's1')).rejects.toThrow('already DELIVERED');
+  });
+});
