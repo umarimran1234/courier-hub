@@ -168,3 +168,54 @@ describe('payout report', () => {
     expect(sent('Payment_Report')).toHaveLength(0);
   });
 });
+
+describe('booking several parcels with InsertBulkBookingData', () => {
+  const second = { ...order, orderRef: '#2', consignee: { ...order.consignee, name: 'Sara Khan' } };
+  const reply = (list: unknown[], more: Record<string, unknown> = {}) => ({ InsertBulkBookingData: [{ isSuccess: true, message: 'Success; Details can be seen in OrderReferenceList', orderReferenceIdList: list, ...more }] });
+
+  it('sends one request for all the parcels and matches each answer by order reference', async () => {
+    const adapter = mnp(reply([{ orderRefNum: '#2', success: true, message: '544794010101499' }, { orderRefNum: '#1', success: true, message: '544794010101498' }]));
+    const out = await adapter.bookMany(ctx(), [order, second]);
+    expect(sent('InsertBulkBookingData')).toHaveLength(1);
+    expect(sent('InsertBookingData')).toHaveLength(0);
+    const data = sent('InsertBulkBookingData')[0].data;
+    expect(data).toMatchObject({ username: 'u', password: 'p', locationID: '33130', subAccountId: 6 });
+    expect(data.BulkConsignmentList).toHaveLength(2);
+    expect(data.BulkConsignmentList[0]).toMatchObject({ id: 1, custRefNo: '#1', consigneeName: 'Ali Khan', destinationCityName: 'Lahore', consigneeEmail: '' });
+    expect(sent('InsertBulkBookingData')[0].retries).toBe(0);
+    expect(out[0]).toMatchObject({ ok: true, result: { trackingNumber: '544794010101498', meta: { pickupLocationId: '33130' } } });
+    expect(out[1]).toMatchObject({ ok: true, result: { trackingNumber: '544794010101499' } });
+  });
+
+  it('keeps one refusal on its parcel and books the rest', async () => {
+    const out = await mnp(reply([{ orderRefNum: '#1', success: true, message: '544794010101498' }, { orderRefNum: '#2', success: false, message: 'COD not allowed for this city' }])).bookMany(ctx(), [order, second]);
+    expect(out[0].ok).toBe(true);
+    expect(out[1]).toMatchObject({ ok: false, sent: true });
+    expect((out[1] as any).error.message).toContain('COD not allowed');
+    expect((out[1] as any).error.retriable).toBe(false);
+  });
+
+  it('does not send what M&P would refuse anyway, and still books the others', async () => {
+    const out = await mnp(reply([{ orderRefNum: '#1', success: true, message: '544794010101498' }])).bookMany(ctx(), [order, { ...second, consignee: { ...second.consignee, phone: '123' } }]);
+    expect(out[1]).toMatchObject({ ok: false, sent: false });
+    expect(sent('InsertBulkBookingData')[0].data.BulkConsignmentList).toHaveLength(1);
+  });
+
+  it('calls a parcel M&P says nothing about unconfirmed, never refused', async () => {
+    const out = await mnp(reply([{ orderRefNum: '#1', success: true, message: '544794010101498' }])).bookMany(ctx(), [order, second]);
+    expect(out[1]).toMatchObject({ ok: false, sent: true });
+    expect((out[1] as any).error.retriable).toBe(true);
+    expect((out[1] as any).error.message).toContain('Check the M&P portal');
+  });
+
+  it('treats a refusal of the whole request, with a reason and no list, as nothing booked', async () => {
+    const out = await mnp({ InsertBulkBookingData: [{ isSuccess: false, message: 'Invalid InsertType' }] }).bookMany(ctx(), [order, second]);
+    for (const item of out) expect(item).toMatchObject({ ok: false, sent: true });
+    expect((out[0] as any).error.retriable).toBe(false);
+  });
+
+  it('sends a parcel twice only once', async () => {
+    const out = await mnp(reply([{ orderRefNum: '#1', success: true, message: '544794010101498' }])).bookMany(ctx(), [order, order]);
+    expect(out[1]).toMatchObject({ ok: false, sent: false });
+  });
+});

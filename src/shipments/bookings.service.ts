@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, HttpException, Injectable, Logg
 import { BookingAttempt, BookingState, Courier, CourierAccount, Prisma, ShipmentStatus, Tenant } from '@prisma/client';
 import { AccountsService } from '../accounts/accounts.service';
 import { CourierRegistry } from '../couriers/courier.registry';
-import { BookingResult, ParcelDetails, TrackResult } from '../couriers/courier.types';
+import { BookingResult, BulkBookingOutcome, CourierAdapter, ParcelDetails, TrackResult } from '../couriers/courier.types';
 import { describeCourierError } from '../common/courier-error.filter';
 import { normalizePkPhone } from '../couriers/util';
 import { CourierError } from '../couriers/courier.errors';
@@ -61,60 +61,147 @@ export class BookingsService {
     try {
       // Checked while holding the lock, so a booking that finished a moment ago is seen.
       await this.refuseDuplicate(tenant.id, courier, dto);
-      result = await adapter.book(this.accounts.toContext(account), {
-        orderRef: dto.orderRef,
-        consignee: dto.consignee,
-        codAmount: dto.codAmount,
-        weightKg: dto.weightKg ?? 0.5,
-        pieces: dto.pieces ?? 1,
-        itemsDescription: dto.itemsDescription,
-        remarks: dto.remarks,
-        fragile: dto.fragile,
-        orderType: dto.orderType,
-        pickupAddressCode: dto.pickupAddressCode,
-        serviceCode: dto.serviceCode,
-        allowDuplicate: dto.allowDuplicate,
-        declaredValue: dto.declaredValue,
-        onSubmit: () => {
+      result = await adapter.book(
+        this.accounts.toContext(account),
+        this.input(dto, () => {
           sent = true;
-        },
-      });
+        }),
+      );
     } catch (e) {
-      const safeToRepeat = !sent || refused(e) || (!!adapter.retrySafeBooking && !dto.allowDuplicate);
-      if (safeToRepeat) {
-        await this.release(attempt.id, sent ? (e as Error).message : null);
-        throw e;
-      }
-      const error = (e as Error).message.slice(0, 500);
-      this.log.warn(`${courier} booking for "${dto.orderRef}" is unconfirmed: ${error}`);
-      // If even this write fails, the attempt stays PENDING and locked, and shows up for checking once stale.
-      await this.prisma.bookingAttempt.update({ where: { id: attempt.id }, data: { state: BookingState.UNKNOWN, error } }).catch(() => undefined);
-      // Where the courier can search by order number, the parcel may be there already.
-      const found = await this.lookup(attempt, account)
-        .then((match) => (match ? this.confirm(tenant, attempt, account, match) : null))
-        .catch((err) => {
-          this.log.warn(`could not check "${dto.orderRef}" at ${courier}: ${(err as Error).message}`);
-          return null;
-        });
-      if (found) return found;
-      throw this.unconfirmed({ ...attempt, error });
+      return this.afterFailure(tenant, attempt, account, courier, adapter, dto, e, sent);
     }
 
     return this.store(attempt, result);
   }
 
-  /** One order after another, each with the same protection as a single booking. One failure doesn't stop the rest. */
+  /**
+   * What happens to an attempt whose booking did not come back with a parcel: released when the courier clearly did not take it,
+   * otherwise kept locked as UNKNOWN, after a look at the courier for the parcel. Returns the parcel if that look finds it.
+   */
+  private async afterFailure(tenant: Tenant, attempt: BookingAttempt, account: CourierAccount, courier: Courier, adapter: CourierAdapter, dto: BookShipmentDto, e: unknown, sent: boolean) {
+    const safeToRepeat = !sent || refused(e) || (!!adapter.retrySafeBooking && !dto.allowDuplicate);
+    if (safeToRepeat) {
+      await this.release(attempt.id, sent ? (e as Error).message : null);
+      throw e;
+    }
+    const error = (e as Error).message.slice(0, 500);
+    this.log.warn(`${courier} booking for "${dto.orderRef}" is unconfirmed: ${error}`);
+    // If even this write fails, the attempt stays PENDING and locked, and shows up for checking once stale.
+    await this.prisma.bookingAttempt.update({ where: { id: attempt.id }, data: { state: BookingState.UNKNOWN, error } }).catch(() => undefined);
+    // Where the courier can search by order number, the parcel may be there already.
+    const found = await this.lookup(attempt, account)
+      .then((match) => (match ? this.confirm(tenant, attempt, account, match) : null))
+      .catch((err) => {
+        this.log.warn(`could not check "${dto.orderRef}" at ${courier}: ${(err as Error).message}`);
+        return null;
+      });
+    if (found) return found;
+    throw this.unconfirmed({ ...attempt, error });
+  }
+
+  /** The input the courier adapter takes, from a booking request. */
+  private input(dto: BookShipmentDto, onSubmit?: () => void) {
+    return {
+      orderRef: dto.orderRef,
+      consignee: dto.consignee,
+      codAmount: dto.codAmount,
+      weightKg: dto.weightKg ?? 0.5,
+      pieces: dto.pieces ?? 1,
+      itemsDescription: dto.itemsDescription,
+      remarks: dto.remarks,
+      fragile: dto.fragile,
+      orderType: dto.orderType,
+      pickupAddressCode: dto.pickupAddressCode,
+      serviceCode: dto.serviceCode,
+      allowDuplicate: dto.allowDuplicate,
+      declaredValue: dto.declaredValue,
+      ...(onSubmit ? { onSubmit } : {}),
+    };
+  }
+
+  /**
+   * Many orders, each with the same protection as a single booking, one failure not stopping the rest. A courier that has a bulk
+   * call (M&P) books its orders for one account together in one request; the others go one after another.
+   */
   async bookMany(tenant: Tenant, items: BookShipmentDto[]) {
-    const results: Record<string, unknown>[] = [];
-    for (const dto of items) {
-      const about = { orderRef: dto.orderRef, courier: dto.courier };
+    const results: Record<string, unknown>[] = new Array(items.length);
+    const about = (dto: BookShipmentDto) => ({ orderRef: dto.orderRef, courier: dto.courier });
+    const done = (index: number, run: Promise<unknown>) =>
+      run.then(
+        (shipment) => void (results[index] = { ...about(items[index]), ok: true, shipment }),
+        (e) => void (results[index] = { ...about(items[index]), ok: false, error: this.describe(e) }),
+      );
+
+    // Which orders can go together: the same courier and account, for a courier with a bulk call.
+    const groups = new Map<string, { courier: Courier; account: CourierAccount; indexes: number[] }>();
+    const singles: number[] = [];
+    for (let index = 0; index < items.length; index += 1) {
+      const dto = items[index];
       try {
-        results.push({ ...about, ok: true, shipment: await this.book(tenant, dto) });
+        const courier = this.registry.parse(dto.courier);
+        const adapter = this.registry.get(courier);
+        if (!adapter.bookMany || process.env.COURIER_BULK_BOOKING === 'off') {
+          singles.push(index);
+          continue;
+        }
+        const account = await this.accounts.resolve(tenant.id, courier, dto.accountId);
+        const key = `${courier}:${account.id}`;
+        const group = groups.get(key) ?? { courier, account, indexes: [] };
+        group.indexes.push(index);
+        groups.set(key, group);
       } catch (e) {
-        results.push({ ...about, ok: false, error: this.describe(e) });
+        results[index] = { ...about(dto), ok: false, error: this.describe(e) };
       }
     }
+    for (const group of groups.values()) {
+      // One order alone gains nothing from the bulk call.
+      if (group.indexes.length === 1) singles.push(...group.indexes);
+      else await this.bookTogether(tenant, items, group, results);
+    }
+    for (const index of singles.sort((a, b) => a - b)) await done(index, this.book(tenant, items[index]));
+
     return { booked: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results };
+  }
+
+  private async bookTogether(tenant: Tenant, items: BookShipmentDto[], group: { courier: Courier; account: CourierAccount; indexes: number[] }, results: Record<string, unknown>[]) {
+    const { courier, account } = group;
+    const adapter = this.registry.get(courier);
+    const about = (dto: BookShipmentDto) => ({ orderRef: dto.orderRef, courier: dto.courier });
+    const fail = (index: number, e: unknown) => void (results[index] = { ...about(items[index]), ok: false, error: this.describe(e) });
+
+    // Every order is written down and locked before the courier is called, exactly as for a single booking.
+    const ready: Array<{ index: number; dto: BookShipmentDto; attempt: BookingAttempt }> = [];
+    for (const index of group.indexes) {
+      const dto = items[index];
+      let attempt: BookingAttempt | null = null;
+      try {
+        attempt = await this.claim(tenant.id, account.id, courier, dto);
+        await this.refuseDuplicate(tenant.id, courier, dto);
+        ready.push({ index, dto, attempt });
+      } catch (e) {
+        if (attempt) await this.release(attempt.id, null).catch(() => undefined);
+        fail(index, e);
+      }
+    }
+    if (ready.length === 0) return;
+
+    let outcomes: BulkBookingOutcome[];
+    try {
+      outcomes = await adapter.bookMany!(this.accounts.toContext(account), ready.map((item) => this.input(item.dto)));
+    } catch (e) {
+      // The call itself broke: whether the courier took any of them is unknown.
+      outcomes = ready.map(() => ({ ok: false as const, error: e as Error, sent: true }));
+    }
+    for (let position = 0; position < ready.length; position += 1) {
+      const { index, dto, attempt } = ready[position];
+      const outcome = outcomes[position] ?? { ok: false as const, error: new Error('The courier gave no answer for this order'), sent: true };
+      try {
+        const shipment = outcome.ok ? await this.store(attempt, outcome.result) : await this.afterFailure(tenant, attempt, account, courier, adapter, dto, outcome.error, outcome.sent);
+        results[index] = { ...about(dto), ok: true, shipment };
+      } catch (e) {
+        fail(index, e);
+      }
+    }
   }
 
   private describe(e: unknown) {

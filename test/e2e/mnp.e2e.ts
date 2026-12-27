@@ -37,6 +37,15 @@ async function fake(cfg: any): Promise<any> {
       if (mp.lose !== 'nothing') throw new CourierError('MNP', 'Network error: ECONNABORTED', { retriable: true });
       return reply([{ isSuccess: 'true', orderReferenceId: cn }]);
     }
+    case 'InsertBulkBookingData': {
+      const list = (cfg.data.BulkConsignmentList as any[]).map((item) => {
+        if (item.consigneeName === 'Refuse Me') return { orderRefNum: item.custRefNo, success: false, message: 'COD not allowed' };
+        const cn = `MNP-${Date.now()}-${++mp.n}`;
+        mp.parcels.push({ cn, ref: item.custRefNo, cod: item.codAmount, phone: item.consigneeMobNo, status: 'Booked' });
+        return { orderRefNum: item.custRefNo, success: true, message: cn };
+      });
+      return reply([{ isSuccess: true, message: 'Success; Details can be seen in OrderReferenceList', orderReferenceIdList: list }]);
+    }
     case 'CN_Detail_Customer_Order_No':
       return reply([{ isSuccess: true, Details: mp.parcels.filter((p) => p.ref === cfg.data.CustomerOrderRef).map((p) => ({ consignmentNumber: p.cn, CustomerOrderNo: p.ref, CODAmount: p.cod, consigneePhoneNo: p.phone.slice(1) })) }]);
     case 'Bulk_Consignment_Tracking_New':

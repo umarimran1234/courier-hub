@@ -7,6 +7,7 @@ import {
   BookingResult,
   CancelOptions,
   Capabilities,
+  BulkBookingOutcome,
   CityInfo,
   CourierAdapter,
   FoundBooking,
@@ -477,7 +478,8 @@ export class MnpAdapter implements CourierAdapter {
     return s;
   }
 
-  async book(ctx: AccountContext, input: BookingInput): Promise<BookingResult> {
+  /** What M&P refuses outright, found before anything is sent. Returns the cleaned values. */
+  private check(input: BookingInput) {
     if (input.orderType && input.orderType !== 'NORMAL') {
       throw new CourierError(C, 'M&P books forward shipments only (no reverse or replacement orders in this API)', { retriable: false });
     }
@@ -495,20 +497,19 @@ export class MnpAdapter implements CourierAdapter {
     if (!/^03\d{9}$/.test(phone)) {
       throw new CourierError(C, `M&P needs the consignee mobile as 03XXXXXXXXX (got "${input.consignee.phone}")`, { retriable: false });
     }
+    return { email, pieces, weight, phone };
+  }
 
-    const auth = this.auth(ctx);
-    const city = await this.resolveCity(ctx, input.consignee.city);
-    const subAccountId = await this.resolveSubAccount(ctx);
-    const locationID = await this.resolveLocation(ctx, input.pickupAddressCode, subAccountId);
-    const payload = {
-      ...auth,
+  /** The per-parcel fields; a single booking and each row of a bulk booking carry the same ones. */
+  private parcelFields(ctx: AccountContext, input: BookingInput, checked: { email: string; pieces: number; weight: number; phone: string }, city: string) {
+    return {
       consigneeName: input.consignee.name.trim(),
       consigneeAddress: input.consignee.address.trim(),
-      consigneeMobNo: phone,
-      consigneeEmail: email, // the manual says the field must be present even when empty
+      consigneeMobNo: checked.phone,
+      consigneeEmail: checked.email, // the manual says the field must be present even when empty
       destinationCityName: city,
-      pieces,
-      weight: Math.round(weight * 1000) / 1000,
+      pieces: checked.pieces,
+      weight: Math.round(checked.weight * 1000) / 1000,
       codAmount: Math.max(0, Math.round(input.codAmount)),
       custRefNo: input.orderRef,
       productDetails: (input.itemsDescription || 'Goods').slice(0, 50),
@@ -516,6 +517,18 @@ export class MnpAdapter implements CourierAdapter {
       service: this.serviceName(String(input.serviceCode || ctx.credentials.service || '')),
       remarks: (input.remarks || '').slice(0, 400),
       insuranceValue: input.declaredValue ? String(Math.round(input.declaredValue)) : '0',
+    };
+  }
+
+  async book(ctx: AccountContext, input: BookingInput): Promise<BookingResult> {
+    const checked = this.check(input);
+    const auth = this.auth(ctx);
+    const city = await this.resolveCity(ctx, input.consignee.city);
+    const subAccountId = await this.resolveSubAccount(ctx);
+    const locationID = await this.resolveLocation(ctx, input.pickupAddressCode, subAccountId);
+    const payload = {
+      ...auth,
+      ...this.parcelFields(ctx, input, checked, city),
       locationID,
       InsertType: this.optionalNumber(ctx, 'insertType') ?? DEFAULT_INSERT_TYPE,
       ReturnLocation: this.optionalNumber(ctx, 'returnLocation') ?? Number(locationID),
@@ -548,6 +561,94 @@ export class MnpAdapter implements CourierAdapter {
       retriable: unclear || res.status >= 500,
       raw: body,
     });
+  }
+
+  /**
+   * Books several parcels with one InsertBulkBookingData call per pickup location (manual section 1.3). Each parcel gets its own
+   * outcome, matched by the order reference (custRefNo) M&P echoes back as orderRefNum. The manual lists no AccountNo,
+   * ReturnLocation or subAccountId for this endpoint; they are sent anyway, as in a single booking, so an account that needs
+   * them keeps them (an extra field that M&P doesn't read is ignored).
+   */
+  async bookMany(ctx: AccountContext, inputs: BookingInput[]): Promise<BulkBookingOutcome[]> {
+    const outcomes: BulkBookingOutcome[] = new Array(inputs.length);
+    const refused = (error: unknown): BulkBookingOutcome => ({ ok: false, error: error instanceof Error ? error : new Error(String(error)), sent: false });
+    type Ready = { index: number; input: BookingInput; fields: Record<string, unknown> };
+    const byLocation = new Map<string, Ready[]>();
+    let auth: ReturnType<MnpAdapter['auth']>;
+    let subAccountId: number;
+    try {
+      auth = this.auth(ctx);
+      subAccountId = await this.resolveSubAccount(ctx);
+    } catch (e) {
+      return inputs.map(() => refused(e));
+    }
+    const seen = new Set<string>();
+    for (let index = 0; index < inputs.length; index += 1) {
+      const input = inputs[index];
+      try {
+        const checked = this.check(input);
+        if (seen.has(input.orderRef)) throw new CourierError(C, `Order ${input.orderRef} is in this request twice`, { retriable: false });
+        seen.add(input.orderRef);
+        const city = await this.resolveCity(ctx, input.consignee.city);
+        const locationID = await this.resolveLocation(ctx, input.pickupAddressCode, subAccountId);
+        const list = byLocation.get(locationID) ?? [];
+        list.push({ index, input, fields: this.parcelFields(ctx, input, checked, city) });
+        byLocation.set(locationID, list);
+      } catch (e) {
+        outcomes[index] = refused(e);
+      }
+    }
+
+    for (const [locationID, group] of byLocation) {
+      const returnLocation = this.optionalNumber(ctx, 'returnLocation') ?? Number(locationID);
+      if (!Number.isFinite(returnLocation)) {
+        const e = new CourierError(C, 'Set returnLocation to the numeric return location M&P issued. The pickup location id is not numeric, so it cannot be used as the default.', { retriable: false });
+        for (const item of group) outcomes[item.index] = refused(e);
+        continue;
+      }
+      const payload = {
+        ...auth,
+        locationID,
+        InsertType: this.optionalNumber(ctx, 'insertType') ?? DEFAULT_INSERT_TYPE,
+        ReturnLocation: returnLocation,
+        subAccountId,
+        BulkConsignmentList: group.map((item, position) => ({ id: position + 1, ...item.fields })),
+      };
+      let res: Awaited<ReturnType<CourierHttp['request']>>;
+      try {
+        // Never retried: a second try could book the same parcels twice.
+        res = await this.http(ctx).request({ method: 'POST', url: '/mycodapi/api/Booking/InsertBulkBookingData', data: payload }, { retries: 0 });
+      } catch (e) {
+        // Whether M&P got it is the error's to say (notSent: it never left); anything else may have booked them.
+        const notSent = e instanceof CourierError && !!e.opts.notSent;
+        for (const item of group) outcomes[item.index] = { ok: false, error: e instanceof Error ? e : new Error(String(e)), sent: !notSent };
+        continue;
+      }
+      const body = asJson(res.data);
+      const row = Array.isArray(body) ? body[0] : body;
+      const list: any[] = row && typeof row === 'object' && Array.isArray((row as any).orderReferenceIdList) ? (row as any).orderReferenceIdList : [];
+      const flag = row && typeof row === 'object' ? (row as any).isSuccess ?? (row as any).isSucces : undefined;
+      const topMessage = row && typeof row === 'object' ? this.messageOf(row) : '';
+      const shipper = (await this.subAccounts(ctx).catch(() => [])).find((sub) => this.sameId(sub.id, String(subAccountId)));
+      const meta = { pickupLocationId: locationID, ...(shipper?.name ? { shipperName: shipper.name } : {}), ...(shipper?.address ? { shipperAddress: String(shipper.address) } : {}) };
+      for (const item of group) {
+        const entry = list.find((candidate) => String(pick(candidate, 'orderRefNum') ?? '').trim() === item.input.orderRef);
+        const said = String(pick(entry, 'message') ?? '').trim();
+        // The consignment number comes back in `message`; a refusal comes back there too, as words.
+        if (entry && truthy(entry.success) && /^[A-Za-z0-9-]{6,}$/.test(said) && /\d/.test(said)) {
+          outcomes[item.index] = { ok: true, result: { trackingNumber: said, meta, raw: body } };
+        } else if (entry) {
+          outcomes[item.index] = { ok: false, sent: true, error: new CourierError(C, `Booking failed: ${said || 'M&P refused the booking'}`, { httpStatus: res.status, retriable: false, raw: body }) };
+        } else if (list.length === 0 && row && typeof row === 'object' && falsy(flag) && topMessage && res.status < 500) {
+          // The whole request was refused, with a reason and no per-parcel list: nothing was booked.
+          outcomes[item.index] = { ok: false, sent: true, error: new CourierError(C, `Booking failed: ${topMessage}`, { httpStatus: res.status, retriable: false, raw: body }) };
+        } else {
+          // M&P answered, but not about this parcel: it may or may not have been booked. Checked at M&P by order number.
+          outcomes[item.index] = { ok: false, sent: true, error: new CourierError(C, `Booking: M&P did not say what became of ${item.input.orderRef} (HTTP ${res.status}). Check the M&P portal before booking again.`, { httpStatus: res.status, retriable: true, raw: body }) };
+        }
+      }
+    }
+    return outcomes;
   }
 
   /** Voids from the location the parcel was booked from; a location given with the request wins. */

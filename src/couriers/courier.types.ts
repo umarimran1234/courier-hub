@@ -54,6 +54,9 @@ export interface BookingInput {
   onSubmit?: () => void;
 }
 
+/** What one parcel of a bulk booking came to. `sent` is false when the request certainly never reached the courier. */
+export type BulkBookingOutcome = { ok: true; result: BookingResult } | { ok: false; error: Error; sent: boolean };
+
 export interface BookingResult {
   trackingNumber: string;
   labelUrl?: string;
@@ -218,6 +221,8 @@ export interface CourierAdapter {
   /** What a login can choose from, before anything is saved. */
   discoverAccounts?(ctx: AccountContext): Promise<unknown>;
   book(ctx: AccountContext, input: BookingInput): Promise<BookingResult>;
+  /** Books several parcels in one call to the courier, where it has such a call. One outcome per input, in order. */
+  bookMany?(ctx: AccountContext, inputs: BookingInput[]): Promise<BulkBookingOutcome[]>;
   track(ctx: AccountContext, trackingNumber: string): Promise<TrackResult>;
   trackMany(ctx: AccountContext, trackingNumbers: string[]): Promise<TrackResult[]>;
   /** True when sending the same order again can't make a second parcel (the courier de-duplicates it). */
